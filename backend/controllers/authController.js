@@ -78,7 +78,7 @@ function setIdempotentRegistration(key, normEmail, passwordDigest, payload) {
 
 exports.register = async (req, res, next) => {
   try {
-    await ensureDbState(4000);
+    await ensureDbState(10000);
     const { name, email, password, institution, preferredLanguage } = req.body;
     if (!name || !email || !password) {
       return res.status(400).json({ error: 'Name, email, and password are required.' });
@@ -233,7 +233,7 @@ exports.register = async (req, res, next) => {
 
 exports.login = async (req, res, next) => {
   try {
-    await ensureDbState(4000);
+    await ensureDbState(10000);
 
     const { email, password } = req.body;
     if (!email || !password) {

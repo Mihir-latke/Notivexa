@@ -22,39 +22,45 @@ const FLASHCARDS_FILE = path.join(DATA_DIR, 'flashcards.json');
 const PLANS_FILE = path.join(DATA_DIR, 'plans.json');
 const VIDEO_JOBS_FILE = path.join(DATA_DIR, 'video_jobs.json');
 
-// Default initial demo users
-const DEFAULT_USERS = [
-  {
-    _id: '507f191e810c19729de860ea',
-    id: '507f191e810c19729de860ea',
-    isDemo: true,
-    name: 'Aryan Sharma',
-    email: 'student@demo.com',
-    passwordHash: bcrypt.hashSync('demo1234', 10),
-    role: 'student',
-    institution: 'Demo College, Mumbai',
-    preferredLanguage: 'English',
-    isActive: true,
-    mfaEnabled: false,
-    studyStats: { documentsUploaded: 1, notesGenerated: 4, flashcardsCreated: 12 },
-    createdAt: new Date().toISOString()
-  },
-  {
-    _id: '507f191e810c19729de860eb',
-    id: '507f191e810c19729de860eb',
-    isDemo: true,
-    name: 'Prof. Meera Joshi',
-    email: 'teacher@demo.com',
-    passwordHash: bcrypt.hashSync('demo1234', 10),
-    role: 'teacher',
-    institution: 'Demo College, Mumbai',
-    preferredLanguage: 'English',
-    isActive: true,
-    mfaEnabled: false,
-    studyStats: { documentsUploaded: 5, notesGenerated: 16, flashcardsCreated: 36 },
-    createdAt: new Date().toISOString()
+// Default initial demo users (generated lazily and omitted in strict production mode)
+function getDefaultUsers() {
+  if (process.env.NODE_ENV === 'production' && process.env.ALLOW_DEMO_MODE !== 'true') {
+    return [];
   }
-];
+  const demoHash = bcrypt.hashSync('demo1234', 10);
+  return [
+    {
+      _id: '507f191e810c19729de860ea',
+      id: '507f191e810c19729de860ea',
+      isDemo: true,
+      name: 'Aryan Sharma',
+      email: 'student@demo.com',
+      passwordHash: demoHash,
+      role: 'student',
+      institution: 'Demo College, Mumbai',
+      preferredLanguage: 'English',
+      isActive: true,
+      mfaEnabled: false,
+      studyStats: { documentsUploaded: 1, notesGenerated: 4, flashcardsCreated: 12 },
+      createdAt: new Date().toISOString()
+    },
+    {
+      _id: '507f191e810c19729de860eb',
+      id: '507f191e810c19729de860eb',
+      isDemo: true,
+      name: 'Prof. Meera Joshi',
+      email: 'teacher@demo.com',
+      passwordHash: demoHash,
+      role: 'teacher',
+      institution: 'Demo College, Mumbai',
+      preferredLanguage: 'English',
+      isActive: true,
+      mfaEnabled: false,
+      studyStats: { documentsUploaded: 5, notesGenerated: 16, flashcardsCreated: 36 },
+      createdAt: new Date().toISOString()
+    }
+  ];
+}
 
 // Default sample document
 const DEFAULT_DOCS = [
@@ -109,7 +115,7 @@ function readJson(file, fallback) {
   } catch (e) {
     console.warn(`[LocalStore] Read error for ${path.basename(file)}:`, e.message);
   }
-  return fallback;
+  return typeof fallback === 'function' ? fallback() : fallback;
 }
 
 function writeJson(file, data) {
@@ -123,7 +129,7 @@ function writeJson(file, data) {
 }
 
 // In-memory caches backed by disk files
-let memoryUsers = readJson(USERS_FILE, DEFAULT_USERS);
+let memoryUsers = readJson(USERS_FILE, getDefaultUsers);
 let memoryDocs = readJson(DOCS_FILE, DEFAULT_DOCS);
 let memoryFlashcards = readJson(FLASHCARDS_FILE, []);
 let memoryPlans = readJson(PLANS_FILE, []);

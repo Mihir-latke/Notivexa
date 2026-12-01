@@ -251,7 +251,7 @@ async function attemptMongoConnect(inputUri) {
   isConnecting = true;
   try {
     await mongoose.connect(uri, {
-      serverSelectionTimeoutMS: 5000,
+      serverSelectionTimeoutMS: 12000,
     });
     console.log(`✅ MongoDB connected successfully to: ${uri.includes('127.0.0.1') ? 'Local MongoDB' : 'Configured Database Cluster'}`);
     if (process.env.NODE_ENV !== 'production' || process.env.RUN_DB_SYNC === 'true') {
@@ -335,7 +335,7 @@ function startMongoManager(inputUri) {
       if (mongoose.connection.readyState !== 1) {
         attemptMongoConnect(uri);
       }
-    }, 15000);
+    }, 5000);
     if (reconnectTimer.unref) reconnectTimer.unref();
   }
 }

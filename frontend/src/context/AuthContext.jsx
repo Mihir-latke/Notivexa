@@ -20,7 +20,7 @@ export function AuthProvider({ children }) {
   }, [])
 
   const login = async (email, password) => {
-    const r = await api.post('/auth/login', { email, password })
+    const r = await api.post('/auth/login', { email, password }, { retryOnTransientError: true })
     if (r.data.mfaRequired) {
       return r.data
     }

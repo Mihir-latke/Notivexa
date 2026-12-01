@@ -30,19 +30,36 @@ export function isTransientConnectionError(err) {
   )
 }
 
-export async function waitForBackendReady(maxWaitMs = 20000) {
+function isBackendHealthyResponse(res) {
+  return res?.status === 200 && (res.data?.status === 'ok' || res.data?.status === 'degraded')
+}
+
+function markServerReady() {
+  serverReady = true
+  if (pingInterval) {
+    clearInterval(pingInterval)
+    pingInterval = null
+  }
+  if (warmupStarted || warmupToastId) {
+    warmupStarted = false
+    toast.success('✅ Server ready!', { id: 'server-warmup', duration: 2500 })
+    warmupToastId = null
+  }
+}
+
+export async function waitForBackendReady(maxWaitMs = 45000) {
   const deadline = Date.now() + maxWaitMs
   while (Date.now() < deadline) {
     try {
-      const res = await axios.get('/api/health', { timeout: 5000 })
-      if (res.status === 200 && res.data?.status !== 'unhealthy') {
-        serverReady = true
+      const res = await axios.get('/api/health', { timeout: 6000 })
+      if (isBackendHealthyResponse(res)) {
+        markServerReady()
         return true
       }
     } catch {
       // Wait and poll again
     }
-    await new Promise(r => setTimeout(r, 1500))
+    await new Promise(r => setTimeout(r, 2000))
   }
   return false
 }
@@ -65,13 +82,8 @@ export function startServerWarmup() {
       elapsed += 5
       try {
         const res = await axios.get('/api/health', { timeout: 8000 })
-        if (res.status === 200 && res.data?.status !== 'unhealthy') {
-          serverReady = true
-          clearInterval(pingInterval)
-          pingInterval = null
-          warmupStarted = false
-          toast.success('✅ Server ready! You can now log in.', { id: 'server-warmup', duration: 3500 })
-          warmupToastId = null
+        if (isBackendHealthyResponse(res)) {
+          markServerReady()
           resolve(true)
           return
         }
@@ -105,7 +117,7 @@ export function startServerWarmup() {
 ;(async () => {
   try {
     const res = await axios.get('/api/health', { timeout: 5000 })
-    if (res.status === 200 && res.data?.status !== 'unhealthy') {
+    if (isBackendHealthyResponse(res)) {
       serverReady = true
     }
   } catch {
@@ -159,8 +171,9 @@ api.interceptors.response.use(
       cfg._hadTransientNetworkError = true
       if (cfg._retryCount <= 2) {
         serverReady = false
+        startServerWarmup()
         await new Promise(r => setTimeout(r, 1200 * cfg._retryCount))
-        await waitForBackendReady(15000)
+        await waitForBackendReady(45000)
         return api.request(cfg)
       }
     }

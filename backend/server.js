@@ -444,8 +444,13 @@ app.get('/api/setup', (req, res) => {
 app.get('/api/health', (req, res) => {
   const isProd = process.env.NODE_ENV === 'production';
   const dbConnected = mongoose.connection.readyState === 1;
-  const status = dbConnected ? 'ok' : (isProd ? 'unhealthy' : 'degraded');
-  const httpStatus = (isProd && !dbConnected) ? 503 : 200;
+  const dbConnecting = mongoose.connection.readyState === 2;
+  const status = dbConnected
+    ? 'ok'
+    : (isProd ? (dbConnecting ? 'starting' : 'unhealthy') : 'degraded');
+  // Return 503 only when explicitly requested (?strict=true) so Render proxy does not kill booting/reconnecting containers with 502
+  const strict = req.query.strict === 'true';
+  const httpStatus = (strict && isProd && !dbConnected) ? 503 : 200;
 
   res.status(httpStatus).json({
     status,

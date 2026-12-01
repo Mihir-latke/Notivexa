@@ -1,7 +1,7 @@
-import { useState } from 'react'
+import { useState, useRef } from 'react'
 import { Link, useNavigate, useLocation } from 'react-router-dom'
 import { useAuth } from '../context/AuthContext'
-import api from '../utils/api'
+import api, { isTransientConnectionError } from '../utils/api'
 import toast from 'react-hot-toast'
 import SEOHead from '../components/SEOHead'
 
@@ -11,6 +11,7 @@ export default function Login() {
   const [showPassword, setShowPassword] = useState(false)
   const [showDemo, setShowDemo] = useState(false)
   const [loading, setLoading] = useState(false)
+  const submittingRef = useRef(false)
 
   // 2FA / MFA state
   const [mfaSession, setMfaSession] = useState(null) // { tempToken, email }
@@ -23,6 +24,8 @@ export default function Login() {
   const set = (k, v) => setForm(f => ({ ...f, [k]: v }))
 
   const doLogin = async (email, password) => {
+    if (submittingRef.current || loading) return
+    submittingRef.current = true
     setLoading(true)
     try {
       const result = await login(email, password)
@@ -40,11 +43,18 @@ export default function Login() {
       navigate('/dashboard')
     } catch (err) {
       const s = err?.response?.status
-      const msg = err?.response?.data?.error || 'Cannot connect to server'
-      if (s === 401) toast.error('Invalid email or password')
-      else if (s === 400) toast.error('Please fill all fields')
-      else toast.error(msg)
+      if (isTransientConnectionError(err)) {
+        toast.error('Server is starting up or restarting. Please wait a few seconds and try again.')
+      } else if (s === 401) {
+        toast.error('Invalid email or password')
+      } else if (s === 400) {
+        toast.error('Please fill all fields')
+      } else {
+        const msg = err?.response?.data?.error || 'Cannot connect to server'
+        toast.error(msg)
+      }
     } finally {
+      submittingRef.current = false
       setLoading(false)
     }
   }
