@@ -27,6 +27,55 @@ const isDbConnected = () => mongoose.connection.readyState === 1;
 
 const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
+const REGISTER_IDEMPOTENCY_TTL_MS = 5 * 60 * 1000;
+const REGISTER_IDEMPOTENCY_MAX = 500;
+const registerIdempotencyCache = new Map();
+const registerInFlight = new Map();
+
+function hashSubmissionSecret(password) {
+  return crypto.createHash('sha256').update(String(password)).digest();
+}
+
+function digestsMatch(a, b) {
+  return Buffer.isBuffer(a) && Buffer.isBuffer(b) && a.length === b.length && crypto.timingSafeEqual(a, b);
+}
+
+function resolveIdempotencyKey(req) {
+  const raw = req.headers['x-idempotency-key'] || req.body?.idempotencyKey;
+  if (!raw || typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (trimmed.length < 8 || trimmed.length > 128) return null;
+  return trimmed;
+}
+
+function getIdempotentRegistration(key, normEmail, passwordDigest) {
+  if (!key) return null;
+  const entry = registerIdempotencyCache.get(key);
+  if (!entry) return null;
+  if (Date.now() - entry.createdAt > REGISTER_IDEMPOTENCY_TTL_MS) {
+    registerIdempotencyCache.delete(key);
+    return null;
+  }
+  if (entry.email !== normEmail || !digestsMatch(entry.passwordDigest, passwordDigest)) {
+    return null;
+  }
+  return entry.payload;
+}
+
+function setIdempotentRegistration(key, normEmail, passwordDigest, payload) {
+  if (!key) return;
+  if (registerIdempotencyCache.size >= REGISTER_IDEMPOTENCY_MAX) {
+    const oldestKey = registerIdempotencyCache.keys().next().value;
+    if (oldestKey) registerIdempotencyCache.delete(oldestKey);
+  }
+  registerIdempotencyCache.set(key, {
+    email: normEmail,
+    passwordDigest,
+    payload,
+    createdAt: Date.now()
+  });
+}
+
 exports.register = async (req, res, next) => {
   try {
     await ensureDbState(4000);
@@ -54,81 +103,126 @@ exports.register = async (req, res, next) => {
       return res.status(400).json({ error: pwCheck.message });
     }
 
+    const idempotencyKey = resolveIdempotencyKey(req);
+    const passwordDigest = hashSubmissionSecret(password);
+
+    // Replay cached registration response if client retries the exact submission after a connection drop
+    const cached = getIdempotentRegistration(idempotencyKey, normEmail, passwordDigest);
+    if (cached) {
+      return res.status(201).json(cached);
+    }
+
+    const flightKey = idempotencyKey ? `${idempotencyKey}:${normEmail}` : null;
+    if (flightKey && registerInFlight.has(flightKey)) {
+      const existingFlight = registerInFlight.get(flightKey);
+      if (digestsMatch(existingFlight.passwordDigest, passwordDigest)) {
+        const result = await existingFlight.promise;
+        return res.status(result.status).json(result.body);
+      }
+    }
+
     // SECURITY: Force role to 'student'. Never allow public self-assignment of 'admin' or 'teacher'
     const assignedRole = 'student';
+    const allowLocalSync = process.env.NODE_ENV !== 'production' || process.env.ALLOW_DEMO_MODE === 'true';
 
-    // 1. If MongoDB Atlas is connected, use MongoDB
-    if (isDbConnected()) {
-      const existing = await User.findOne({ email: normEmail });
-      if (existing) {
-        return res.status(409).json({ error: 'Email is already registered. Please sign in.' });
-      }
-      const existingLocal = localStore.findUserByEmail(normEmail);
-      if (existingLocal) {
-        return res.status(409).json({ error: 'Email is already registered. Please sign in.' });
-      }
+    const executeRegistration = async () => {
+      // 1. If MongoDB Atlas is connected, use MongoDB as the authoritative store
+      if (isDbConnected()) {
+        const existing = await User.findOne({ email: normEmail });
+        if (existing) {
+          return { status: 409, body: { error: 'Email is already registered. Please sign in.' } };
+        }
+        if (allowLocalSync) {
+          const existingLocal = localStore.findUserByEmail(normEmail);
+          if (existingLocal) {
+            return { status: 409, body: { error: 'Email is already registered. Please sign in.' } };
+          }
+        }
 
-      const user = await User.create({
-        name: name.trim(),
-        email: normEmail,
-        password,
-        role: assignedRole,
-        institution: institution ? institution.trim() : '',
-        preferredLanguage: preferredLanguage ? preferredLanguage.trim() : 'English',
-        isActive: true,
-        mfaEnabled: false
-      });
-
-      // Dual-write to local store so both stores remain fully populated
-      try {
-        await localStore.createUser({
+        const user = await User.create({
           name: name.trim(),
           email: normEmail,
           password,
           role: assignedRole,
           institution: institution ? institution.trim() : '',
-          preferredLanguage: preferredLanguage ? preferredLanguage.trim() : 'English'
+          preferredLanguage: preferredLanguage ? preferredLanguage.trim() : 'English',
+          isActive: true,
+          mfaEnabled: false
         });
-      } catch (e) {
-        // Local cache ignore if duplicate
+
+        // Cache in memory without re-running expensive bcrypt hashing or blocking response on disk I/O
+        if (allowLocalSync) {
+          try {
+            localStore.cacheSyncedUser({
+              _id: user._id,
+              name: user.name,
+              email: normEmail,
+              passwordHash: user.password,
+              role: assignedRole,
+              institution: user.institution,
+              preferredLanguage: user.preferredLanguage,
+              persist: process.env.NODE_ENV !== 'production'
+            });
+          } catch (e) {
+            // Local cache ignore if duplicate
+          }
+        }
+
+        const payload = {
+          success: true,
+          token: signToken(user._id),
+          user: user.toJSON()
+        };
+        setIdempotentRegistration(idempotencyKey, normEmail, passwordDigest, payload);
+        return { status: 201, body: payload };
       }
 
-      return res.status(201).json({
-        success: true,
-        token: signToken(user._id),
-        user
+      // 2. If MongoDB is not connected, use the autonomous local database store (or reject in production)
+      if (process.env.NODE_ENV === 'production' && process.env.ALLOW_DEMO_MODE !== 'true') {
+        return { status: 503, body: { error: 'Database service is currently unavailable. Please try again shortly.' } };
+      }
+
+      console.log(`[Auth] MongoDB not connected: Registering "${normEmail}" in autonomous local store`);
+      const existingLocal = localStore.findUserByEmail(normEmail);
+      if (existingLocal) {
+        return { status: 409, body: { error: 'Email is already registered. Please sign in.' } };
+      }
+
+      const newUser = await localStore.createUser({
+        name: name.trim(),
+        email: normEmail,
+        password,
+        role: assignedRole,
+        institution: institution ? institution.trim() : '',
+        preferredLanguage: preferredLanguage ? preferredLanguage.trim() : 'English'
       });
+
+      // Trigger background attempt to connect & sync to MongoDB Atlas
+      attemptMongoConnect().catch(() => {});
+
+      const payload = {
+        success: true,
+        token: signToken(newUser._id || newUser.id),
+        user: newUser,
+        message: 'Account created successfully!'
+      };
+      setIdempotentRegistration(idempotencyKey, normEmail, passwordDigest, payload);
+      return { status: 201, body: payload };
+    };
+
+    const promise = executeRegistration();
+    if (flightKey) {
+      registerInFlight.set(flightKey, { promise, passwordDigest });
     }
 
-    // 2. If MongoDB is not connected, use the autonomous local database store (or reject in production)
-    if (process.env.NODE_ENV === 'production' && process.env.ALLOW_DEMO_MODE !== 'true') {
-      return res.status(503).json({ error: 'Database service is currently unavailable. Please try again shortly.' });
+    try {
+      const result = await promise;
+      return res.status(result.status).json(result.body);
+    } finally {
+      if (flightKey) {
+        registerInFlight.delete(flightKey);
+      }
     }
-
-    console.log(`[Auth] MongoDB not connected: Registering "${normEmail}" in autonomous local store`);
-    const existingLocal = localStore.findUserByEmail(normEmail);
-    if (existingLocal) {
-      return res.status(409).json({ error: 'Email is already registered. Please sign in.' });
-    }
-
-    const newUser = await localStore.createUser({
-      name: name.trim(),
-      email: normEmail,
-      password,
-      role: assignedRole,
-      institution: institution ? institution.trim() : '',
-      preferredLanguage: preferredLanguage ? preferredLanguage.trim() : 'English'
-    });
-
-    // Trigger background attempt to connect & sync to MongoDB Atlas
-    attemptMongoConnect().catch(() => {});
-
-    return res.status(201).json({
-      success: true,
-      token: signToken(newUser._id || newUser.id),
-      user: newUser,
-      message: 'Account created successfully!'
-    });
   } catch (err) {
     if (err.code === 11000) {
       return res.status(409).json({ error: 'Email is already registered. Please sign in.' });

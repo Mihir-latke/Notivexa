@@ -47,6 +47,7 @@ const allowedOrigins = [
   'https://notivexa.com',
   'https://www.notivexa.com',
   'https://notivexa.onrender.com',
+  process.env.RENDER_EXTERNAL_URL,
   process.env.FRONTEND_URL
 ].filter(Boolean);
 
@@ -54,6 +55,9 @@ app.use(cors({
   origin: (origin, callback) => {
     if (!origin) return callback(null, true);
     if (allowedOrigins.includes(origin)) return callback(null, true);
+    if (/^https:\/\/notivexa(-[a-z0-9-]+)?\.onrender\.com$/i.test(origin)) {
+      return callback(null, true);
+    }
     // In local development or test mode, allow localhost/127.0.0.1
     if (process.env.NODE_ENV !== 'production' && /localhost|127\.0\.0\.1/.test(origin)) {
       return callback(null, true);
@@ -62,7 +66,7 @@ app.use(cors({
   },
   credentials: true,
   methods: ['GET','POST','PUT','DELETE','PATCH','OPTIONS'],
-  allowedHeaders: ['Content-Type', 'Authorization']
+  allowedHeaders: ['Content-Type', 'Authorization', 'X-Idempotency-Key']
 }));
 
 app.use(rateLimit({ windowMs: 15 * 60 * 1000, max: 500, message: { error: 'Too many requests.' } }));
@@ -500,6 +504,14 @@ if (effectiveMongoUri) {
 let server = null;
 if (require.main === module) {
   server = app.listen(PORT, '0.0.0.0', () => console.log(`🚀 Notivexa running on http://localhost:${PORT}`));
+  // Keep sockets open longer than Render / Cloudflare reverse proxies (prevents net::ERR_CONNECTION_CLOSED)
+  server.keepAliveTimeout = 120 * 1000;
+  server.headersTimeout = 125 * 1000;
+  server.requestTimeout = 300 * 1000;
+
+  process.on('unhandledRejection', (reason) => {
+    console.error('[UnhandledRejection]', reason && reason.stack ? reason.stack : reason);
+  });
 }
 
 function handleGracefulShutdown(signal) {

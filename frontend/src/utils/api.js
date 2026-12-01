@@ -16,8 +16,39 @@ function formatWarmupTime(secs) {
   return `${Math.floor(secs / 60)}m ${secs % 60}s`
 }
 
+let warmupPromise = null
+
+export function isTransientConnectionError(err) {
+  if (!err || err.code === 'ERR_CANCELED') return false
+  const status = err.response?.status
+  if (status === 502 || status === 503 || status === 504) return true
+  return !err.response && (
+    err.code === 'ERR_NETWORK' ||
+    err.code === 'ECONNABORTED' ||
+    err.code === 'ECONNREFUSED' ||
+    err.message === 'Network Error'
+  )
+}
+
+export async function waitForBackendReady(maxWaitMs = 20000) {
+  const deadline = Date.now() + maxWaitMs
+  while (Date.now() < deadline) {
+    try {
+      const res = await axios.get('/api/health', { timeout: 5000 })
+      if (res.status === 200 && res.data?.status !== 'unhealthy') {
+        serverReady = true
+        return true
+      }
+    } catch {
+      // Wait and poll again
+    }
+    await new Promise(r => setTimeout(r, 1500))
+  }
+  return false
+}
+
 export function startServerWarmup() {
-  if (warmupStarted) return
+  if (warmupStarted) return warmupPromise
   warmupStarted = true
 
   // Show a dismissable loading toast immediately
@@ -29,37 +60,45 @@ export function startServerWarmup() {
   let elapsed = 0
   const MAX_WAIT_SECS = 120   // give up after 2 minutes
 
-  pingInterval = setInterval(async () => {
-    elapsed += 5
-    try {
-      const res = await axios.get('/api/health', { timeout: 8000 })
-      if (res.status === 200 && res.data?.status !== 'unhealthy') {
-        serverReady = true
+  warmupPromise = new Promise((resolve) => {
+    pingInterval = setInterval(async () => {
+      elapsed += 5
+      try {
+        const res = await axios.get('/api/health', { timeout: 8000 })
+        if (res.status === 200 && res.data?.status !== 'unhealthy') {
+          serverReady = true
+          clearInterval(pingInterval)
+          pingInterval = null
+          warmupStarted = false
+          toast.success('✅ Server ready! You can now log in.', { id: 'server-warmup', duration: 3500 })
+          warmupToastId = null
+          resolve(true)
+          return
+        }
+      } catch {
+        // Still booting — ignore error and keep pinging
+      }
+
+      if (elapsed >= MAX_WAIT_SECS) {
         clearInterval(pingInterval)
         pingInterval = null
-        toast.success('✅ Server ready! You can now log in.', { id: 'server-warmup', duration: 3500 })
-        warmupToastId = null
-        return
+        warmupStarted = false
+        toast.error(
+          '⚠️ Server is taking longer than usual. Try refreshing the page.',
+          { id: 'server-warmup', duration: 8000 }
+        )
+        resolve(false)
+      } else {
+        // Update the loading message with live elapsed time
+        toast.loading(
+          `⏳ Server warming up… (${formatWarmupTime(elapsed)} elapsed — usually finishes in 30–60s)`,
+          { id: 'server-warmup', duration: Infinity }
+        )
       }
-    } catch {
-      // Still booting — ignore error and keep pinging
-    }
+    }, 5000)   // poll every 5 seconds
+  })
 
-    if (elapsed >= MAX_WAIT_SECS) {
-      clearInterval(pingInterval)
-      pingInterval = null
-      toast.error(
-        '⚠️ Server is taking longer than usual. Try refreshing the page.',
-        { id: 'server-warmup', duration: 8000 }
-      )
-    } else {
-      // Update the loading message with live elapsed time
-      toast.loading(
-        `⏳ Server warming up… (${formatWarmupTime(elapsed)} elapsed — usually finishes in 30–60s)`,
-        { id: 'server-warmup', duration: Infinity }
-      )
-    }
-  }, 5000)   // poll every 5 seconds
+  return warmupPromise
 }
 
 // Probe once on module load — if server responds instantly it's already warm
@@ -84,11 +123,13 @@ api.interceptors.request.use(cfg => {
 })
 
 api.interceptors.response.use(
-  r => r,
-  err => {
+  r => {
+    serverReady = true
+    return r
+  },
+  async err => {
     const status = err.response?.status
-    const isNetworkError = !err.response && (err.code === 'ERR_NETWORK' || err.code === 'ECONNREFUSED' || err.message === 'Network Error')
-    const isServerStartup = status === 503 || status === 502 || isNetworkError
+    const isTransient = isTransientConnectionError(err)
 
     // ── 401 → redirect to login (unless already on login/register page)
     if (status === 401) {
@@ -101,10 +142,34 @@ api.interceptors.response.use(
       return Promise.reject(err)
     }
 
-    // ── 503 / 502 / network error → server is cold-starting
-    if (isServerStartup && !serverReady) {
+    // Tag error if a prior retry experienced a transient connection drop
+    if (err.config?._hadTransientNetworkError) {
+      err.wasRetriedAfterNetworkError = true
+    }
+
+    // ── Automatically retry idempotent requests on ERR_CONNECTION_CLOSED / 502 / 503
+    const cfg = err.config
+    const hasIdempotencyKey = Boolean(
+      typeof cfg?.headers?.get === 'function'
+        ? cfg.headers.get('X-Idempotency-Key')
+        : (cfg?.headers?.['X-Idempotency-Key'] || cfg?.headers?.['x-idempotency-key'])
+    )
+    if (isTransient && cfg && (hasIdempotencyKey || cfg.retryOnTransientError)) {
+      cfg._retryCount = (cfg._retryCount || 0) + 1
+      cfg._hadTransientNetworkError = true
+      if (cfg._retryCount <= 2) {
+        serverReady = false
+        await new Promise(r => setTimeout(r, 1200 * cfg._retryCount))
+        await waitForBackendReady(15000)
+        return api.request(cfg)
+      }
+    }
+
+    // ── 503 / 502 / network error → server is cold-starting or restarting
+    if (isTransient) {
+      serverReady = false
       startServerWarmup()
-      // Suppress the generic "Server error" toast for startup failures
+      // Suppress the generic "Server error" toast for transient startup failures
       return Promise.reject(err)
     }
 

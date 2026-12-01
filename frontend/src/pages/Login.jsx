@@ -1,12 +1,13 @@
 import { useState } from 'react'
-import { Link, useNavigate } from 'react-router-dom'
+import { Link, useNavigate, useLocation } from 'react-router-dom'
 import { useAuth } from '../context/AuthContext'
 import api from '../utils/api'
 import toast from 'react-hot-toast'
 import SEOHead from '../components/SEOHead'
 
 export default function Login() {
-  const [form, setForm] = useState({ email: '', password: '' })
+  const location = useLocation()
+  const [form, setForm] = useState({ email: location.state?.email || '', password: '' })
   const [showPassword, setShowPassword] = useState(false)
   const [showDemo, setShowDemo] = useState(false)
   const [loading, setLoading] = useState(false)

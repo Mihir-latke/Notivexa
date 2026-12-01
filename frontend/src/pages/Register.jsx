@@ -1,20 +1,42 @@
-import { useState } from 'react'
+import { useState, useRef } from 'react'
 import { Link, useNavigate } from 'react-router-dom'
 import { useAuth } from '../context/AuthContext'
+import { isTransientConnectionError } from '../utils/api'
 import toast from 'react-hot-toast'
 import SEOHead from '../components/SEOHead'
 import PasswordStrengthIndicator, { checkPasswordStrength } from '../components/PasswordStrengthIndicator'
+
+function makeSubmissionKey() {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID()
+  }
+  return `reg_${Date.now()}_${Math.random().toString(36).slice(2, 12)}`
+}
 
 export default function Register() {
   const [form, setForm] = useState({ name:'', email:'', password:'', role:'student', institution:'' })
   const [showPassword, setShowPassword] = useState(false)
   const [loading, setLoading] = useState(false)
-  const { register } = useAuth()
+  const [conflictEmail, setConflictEmail] = useState('')
+  const [inlineError, setInlineError] = useState('')
+  const submittingRef = useRef(false)
+  const attemptRef = useRef({ signature: '', key: '', hadNetworkDrop: false })
+  const { register, login } = useAuth()
   const navigate = useNavigate()
-  const set = (k, v) => setForm(f => ({ ...f, [k]: v }))
+  const set = (k, v) => {
+    if (k === 'email' || k === 'password') {
+      setConflictEmail('')
+      setInlineError('')
+    }
+    setForm(f => ({ ...f, [k]: v }))
+  }
 
   const handleSubmit = async e => {
     e.preventDefault()
+    if (submittingRef.current || loading) return
+    setConflictEmail('')
+    setInlineError('')
+
     if (!form.name.trim()) { toast.error('Please enter your full name'); return }
     if (!form.email.trim()) { toast.error('Please enter your email address'); return }
     
@@ -26,16 +48,64 @@ export default function Register() {
       else if (!pwCheck.rules.special.valid) toast.error('Password must contain at least 1 special character (!@#$%)')
       return
     }
-    
+
+    const signature = `${form.email.toLowerCase().trim()}::${form.password}`
+    if (attemptRef.current.signature !== signature) {
+      attemptRef.current = {
+        signature,
+        key: makeSubmissionKey(),
+        hadNetworkDrop: false
+      }
+    }
+
+    submittingRef.current = true
     setLoading(true)
     try {
-      await register(form)
+      await register(form, attemptRef.current.key)
+      attemptRef.current = { signature: '', key: '', hadNetworkDrop: false }
       toast.success(`Welcome to Notivexa, ${form.name}! 📖`)
       navigate('/dashboard')
     } catch (err) {
-      if (err?.response?.status === 409) toast.error('Email is already registered. Please sign in.')
-      else toast.error(err?.response?.data?.error || 'Registration could not be completed. Please try again.')
+      const status = err?.response?.status
+      const droppedOnWire = isTransientConnectionError(err)
+      const retriedAfterDrop = Boolean(err?.wasRetriedAfterNetworkError || attemptRef.current.hadNetworkDrop)
+
+      if (droppedOnWire) {
+        attemptRef.current.hadNetworkDrop = true
+        const msg = 'Connection was interrupted while reaching the server. Please wait a moment and click "Create Free Account" again.'
+        setInlineError(msg)
+        toast.error(msg)
+        return
+      }
+
+      if (status === 409) {
+        // If our previous attempt dropped mid-flight after the backend created the account,
+        // securely sign in using the exact password the user just entered.
+        if (retriedAfterDrop) {
+          try {
+            const loginResult = await login(form.email, form.password)
+            if (loginResult && loginResult.mfaRequired) {
+              navigate('/login', { state: { email: form.email.trim() } })
+              return
+            }
+            attemptRef.current = { signature: '', key: '', hadNetworkDrop: false }
+            toast.success(`Welcome to Notivexa, ${form.name}! 📖`)
+            navigate('/dashboard')
+            return
+          } catch {
+            // Fall through to standard duplicate-account prompt if credentials don't match
+          }
+        }
+        attemptRef.current.hadNetworkDrop = false
+        setConflictEmail(form.email.trim())
+        toast.error('Email is already registered. Please sign in.')
+      } else {
+        const msg = err?.response?.data?.error || 'Registration could not be completed. Please try again.'
+        setInlineError(msg)
+        toast.error(msg)
+      }
     } finally {
+      submittingRef.current = false
       setLoading(false)
     }
   }
@@ -137,6 +207,50 @@ export default function Register() {
             />
             <PasswordStrengthIndicator password={form.password} />
           </div>
+
+          {conflictEmail && (
+            <div
+              role="alert"
+              style={{
+                background: 'rgba(245, 158, 11, 0.1)',
+                border: '1px solid rgba(245, 158, 11, 0.4)',
+                borderRadius: 10,
+                padding: '10px 12px',
+                marginBottom: 10,
+                fontSize: 12.5,
+                color: '#92400E'
+              }}
+            >
+              <div style={{ fontWeight: 700, marginBottom: 4 }}>
+                An account with <strong>{conflictEmail}</strong> is already registered.
+              </div>
+              <button
+                type="button"
+                className="btn btn-s btn-sm"
+                onClick={() => navigate('/login', { state: { email: conflictEmail } })}
+                style={{ fontWeight: 700, marginTop: 4 }}
+              >
+                Sign In with this email →
+              </button>
+            </div>
+          )}
+
+          {inlineError && !conflictEmail && (
+            <div
+              role="alert"
+              style={{
+                background: 'rgba(239, 68, 68, 0.08)',
+                border: '1px solid rgba(239, 68, 68, 0.35)',
+                borderRadius: 10,
+                padding: '10px 12px',
+                marginBottom: 10,
+                fontSize: 12.5,
+                color: '#991B1B'
+              }}
+            >
+              {inlineError}
+            </div>
+          )}
 
           <button
             type="submit"

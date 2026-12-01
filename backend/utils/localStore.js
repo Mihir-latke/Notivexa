@@ -170,6 +170,34 @@ exports.createUser = async ({ name, email, password, role = 'student', instituti
   return userSafe;
 };
 
+exports.cacheSyncedUser = ({ _id, name, email, passwordHash, role = 'student', institution = '', preferredLanguage = 'English', persist = false }) => {
+  if (!email) return null;
+  const normEmail = email.toLowerCase().trim();
+  const existing = exports.findUserByEmail(normEmail);
+  if (existing) return existing;
+
+  const uid = (_id || generateValidId()).toString();
+  const cachedUser = {
+    _id: uid,
+    id: uid,
+    name: (name || '').trim(),
+    email: normEmail,
+    passwordHash: passwordHash || '',
+    role: role === 'teacher' ? 'teacher' : 'student',
+    institution: (institution || '').trim(),
+    preferredLanguage: preferredLanguage || 'English',
+    isActive: true,
+    mfaEnabled: false,
+    studyStats: { documentsUploaded: 0, notesGenerated: 0, flashcardsCreated: 0 },
+    createdAt: new Date().toISOString()
+  };
+  memoryUsers.push(cachedUser);
+  if (persist) {
+    setImmediate(() => writeJson(USERS_FILE, memoryUsers));
+  }
+  return cachedUser;
+};
+
 exports.comparePassword = async (user, password) => {
   if (!user || !password) return false;
   if (user.passwordHash) {

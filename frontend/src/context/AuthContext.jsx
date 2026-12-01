@@ -36,8 +36,11 @@ export function AuthProvider({ children }) {
     setUser(userData)
   }
 
-  const register = async (data) => {
-    const r = await api.post('/auth/register', data)
+  const register = async (data, idempotencyKey) => {
+    const config = idempotencyKey
+      ? { headers: { 'X-Idempotency-Key': idempotencyKey } }
+      : undefined
+    const r = await api.post('/auth/register', data, config)
     localStorage.setItem('ntv_token', r.data.token)
     localStorage.setItem('ntv_user', JSON.stringify(r.data.user))
     setUser(r.data.user)

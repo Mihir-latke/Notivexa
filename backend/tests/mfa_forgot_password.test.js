@@ -79,8 +79,10 @@ describe('Notivexa Security Suite: Strong Password, MFA, and Forgot Password', (
     });
 
     it('Successfully registers user with strong password', async () => {
+      const idempotencyKey = `test-idem-${Date.now()}`;
       const res = await request(app)
         .post('/api/auth/register')
+        .set('X-Idempotency-Key', idempotencyKey)
         .send({
           name: 'MFA User',
           email: testEmail,
@@ -91,6 +93,40 @@ describe('Notivexa Security Suite: Strong Password, MFA, and Forgot Password', (
       expect(res.body.success).toBe(true);
       expect(res.body.token).toBeDefined();
       sessionToken = res.body.token;
+
+      // Replaying the exact submission with the same idempotency key (e.g. after ERR_CONNECTION_CLOSED) returns 201
+      const replayRes = await request(app)
+        .post('/api/auth/register')
+        .set('X-Idempotency-Key', idempotencyKey)
+        .send({
+          name: 'MFA User',
+          email: testEmail,
+          password: strongPassword
+        });
+
+      expect(replayRes.status).toBe(201);
+      expect(replayRes.body.success).toBe(true);
+      expect(replayRes.body.token).toBe(res.body.token);
+
+      // Replaying with wrong password or different key must still be rejected as 409 Conflict
+      const wrongSecretRes = await request(app)
+        .post('/api/auth/register')
+        .set('X-Idempotency-Key', idempotencyKey)
+        .send({
+          name: 'MFA User',
+          email: testEmail,
+          password: 'OtherPassword99!'
+        });
+      expect(wrongSecretRes.status).toBe(409);
+
+      const dupRes = await request(app)
+        .post('/api/auth/register')
+        .send({
+          name: 'MFA User',
+          email: testEmail,
+          password: strongPassword
+        });
+      expect(dupRes.status).toBe(409);
     });
   });
 
