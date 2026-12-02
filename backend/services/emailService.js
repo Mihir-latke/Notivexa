@@ -200,10 +200,12 @@ function getTransporter(cfg = getEmailConfig()) {
   resetTransporter();
 
   const rejectUnauthorized = process.env.SMTP_TLS_REJECT_UNAUTHORIZED !== 'false';
+  const smtpFamily = parseInt(process.env.SMTP_FAMILY || '4', 10);
   const transportOptions = {
     pool: true,
     maxConnections: 3,
     maxMessages: 50,
+    family: smtpFamily === 6 ? 6 : 4,
     auth: {
       user: cfg.smtpUser,
       pass: cfg.smtpPass

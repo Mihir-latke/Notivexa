@@ -106,6 +106,7 @@ describe('Notivexa Email Infrastructure & SMTP Timeout Fix Suite (12 Scenarios)'
     expect(opts.secure).toBe(false);
     expect(opts.requireTLS).toBe(true);
     expect(opts.pool).toBe(true);
+    expect(opts.family).toBe(4);
   });
 
   it('2. Signup email delivery succeeds via configured HTTPS provider (Brevo) without blocking signup', async () => {
