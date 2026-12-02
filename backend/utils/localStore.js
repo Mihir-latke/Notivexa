@@ -263,6 +263,25 @@ exports.setMfaOtp = (id, otpHash, expiresAt) => {
   return true;
 };
 
+exports.clearResetPasswordOtp = (email) => {
+  const user = exports.findUserByEmail(email);
+  if (!user) return false;
+  delete user.resetPasswordOtp;
+  delete user.resetPasswordExpires;
+  delete user.resetPasswordAttempts;
+  writeJson(USERS_FILE, memoryUsers);
+  return true;
+};
+
+exports.clearMfaOtp = (id) => {
+  const user = exports.findUserById(id);
+  if (!user) return false;
+  delete user.mfaOtp;
+  delete user.mfaOtpExpires;
+  writeJson(USERS_FILE, memoryUsers);
+  return true;
+};
+
 exports.toggleMfa = (id, enabled) => {
   const user = exports.findUserById(id);
   if (!user) return null;

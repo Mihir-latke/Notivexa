@@ -431,6 +431,7 @@ app.use('/api/planner',    require('./routes/planner'));
 app.use('/api/video-studio', aiLimiter, require('./routes/videoStudio'));
 
 // API Setup status endpoint
+const emailService = require('./services/emailService');
 app.get('/api/setup', (req, res) => {
   const keys = {
     gemini:     process.env.GEMINI_API_KEY,
@@ -446,6 +447,7 @@ app.get('/api/setup', (req, res) => {
   Object.entries(keys).forEach(([name, val]) => {
     status[name] = !!(val && !val.startsWith('your_'));
   });
+  status.email = emailService.isEmailConfigured();
   
   if (!status.gemini && !status.groq && !status.claude) {
     instructions.ai = 'Add GROQ_API_KEY (free at console.groq.com) or GEMINI_API_KEY (free at aistudio.google.com)';
@@ -453,12 +455,19 @@ app.get('/api/setup', (req, res) => {
   if (!status.googleTTS && !status.elevenLabs) {
     instructions.tts = 'Using high-speed Edge TTS for audio narration.';
   }
+  if (!status.email) {
+    instructions.email = 'Configure BREVO_API_KEY, RESEND_API_KEY, or SENDGRID_API_KEY (recommended for Render) or SMTP credentials.';
+  }
   
   res.json({ 
     status,
     hasAI: Boolean(status.gemini || status.groq || status.claude),
     hasTTS: Boolean(status.googleTTS || status.elevenLabs),
     edgeTTS: true,
+    email: {
+      configured: emailService.isEmailConfigured(),
+      provider: emailService.getActiveProvider()
+    },
     database: {
       configured: isDatabaseConfigured(),
       connected: mongoose.connection.readyState === 1,
@@ -618,6 +627,7 @@ if (require.main === module) {
 
 function handleGracefulShutdown(signal) {
   console.log(`[SHUTDOWN] Received ${signal}. Closing server gracefully...`);
+  emailService.resetTransporter();
   if (server) {
     server.close(async () => {
       console.log('[SHUTDOWN] HTTP server closed.');

@@ -200,6 +200,11 @@ exports.register = async (req, res, next) => {
         };
         setIdempotentRegistration(idempotencyKey, normEmail, passwordDigest, payload);
         console.info(`[Auth Register] Account created for ${maskEmail(normEmail)}`);
+        if (emailService.isEmailConfigured() && process.env.NODE_ENV !== 'test') {
+          emailService.sendWelcomeEmail(normEmail, user.name).catch(err => {
+            console.warn('[Welcome Email Skip]', err?.message || err);
+          });
+        }
         return { status: 201, body: payload };
       }
 
@@ -300,6 +305,9 @@ exports.login = async (req, res, next) => {
 
             const emailRes = await emailService.sendMfaOtp(normEmail, user.name, otp);
             if (!emailRes.success && process.env.NODE_ENV !== 'test') {
+              user.mfaOtp = undefined;
+              user.mfaOtpExpires = undefined;
+              await user.save().catch(() => {});
               console.error(`[Auth Login MFA Email Error] ${maskEmail(normEmail)}: ${emailRes.error}`);
               return res.status(503).json({ error: emailRes.error || 'Email service is temporarily unavailable to send verification code.' });
             }
@@ -572,6 +580,9 @@ exports.resendMfaOtp = async (req, res, next) => {
 
         const emailRes = await emailService.sendMfaOtp(user.email, user.name, otp);
         if (!emailRes.success && process.env.NODE_ENV !== 'test') {
+          user.mfaOtp = undefined;
+          user.mfaOtpExpires = undefined;
+          await user.save().catch(() => {});
           return res.status(503).json({ error: emailRes.error || 'Email service is temporarily unavailable to resend verification code.' });
         }
 
@@ -627,11 +638,14 @@ exports.forgotPassword = async (req, res, next) => {
 
     let userFound = false;
     let emailResult = null;
+    let mongoUserDoc = null;
+    let usedLocalStore = false;
 
     if (isDbConnected()) {
       const user = await User.findOne({ email: normEmail });
       if (user) {
         userFound = true;
+        mongoUserDoc = user;
         user.resetPasswordOtp = otpHash;
         user.resetPasswordExpires = expiresAt;
         user.resetPasswordAttempts = 0;
@@ -644,13 +658,22 @@ exports.forgotPassword = async (req, res, next) => {
       const localUser = localStore.findUserByEmail(normEmail);
       if (localUser) {
         userFound = true;
+        usedLocalStore = true;
         localStore.setResetPasswordOtp(normEmail, otpHash, expiresAt);
         emailResult = await emailService.sendPasswordResetOtp(normEmail, localUser.name, otp);
       }
     }
 
-    // If account was found and email sending failed, return service unavailable
+    // Roll back unsent OTP and return 503 if email delivery failed
     if (userFound && emailResult && !emailResult.success && process.env.NODE_ENV !== 'test') {
+      if (mongoUserDoc) {
+        mongoUserDoc.resetPasswordOtp = undefined;
+        mongoUserDoc.resetPasswordExpires = undefined;
+        await mongoUserDoc.save().catch(() => {});
+      }
+      if (usedLocalStore) {
+        localStore.clearResetPasswordOtp(normEmail);
+      }
       return res.status(503).json({
         error: emailResult.error || 'Email delivery service is temporarily unavailable.'
       });
