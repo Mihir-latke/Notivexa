@@ -61,10 +61,10 @@ const authenticate = async (req, res, next) => {
 
     // Ensure DB state before checking MongoDB
     const { ensureDbState } = require('../utils/dbSync');
-    await ensureDbState(2000);
+    const dbReady = await ensureDbState(6000);
 
     // 1. Check MongoDB if connected
-    if (mongoose.connection.readyState === 1) {
+    if (dbReady && mongoose.connection.readyState === 1) {
       try {
         const user = await User.findById(decoded.id);
         if (user) {
@@ -75,11 +75,16 @@ const authenticate = async (req, res, next) => {
           return next();
         }
       } catch (err) {
-        console.warn('[Auth Middleware DB Lookup Error]', err.message);
+        console.warn('[Auth Middleware DB Lookup Error]', err.name, err.message);
+        if (process.env.NODE_ENV === 'production' && process.env.ALLOW_DEMO_MODE !== 'true') {
+          return res.status(503).json({ error: 'Database service temporarily unavailable.' });
+        }
       }
+    } else if (process.env.NODE_ENV === 'production' && process.env.ALLOW_DEMO_MODE !== 'true') {
+      return res.status(503).json({ error: 'Database connection is not ready. Please try again.' });
     }
 
-    // 2. Check local store fallback
+    // 2. Check local store fallback (non-production or explicit demo mode)
     const localUser = localStore.findUserById(decoded.id);
     if (localUser) {
       if (!localUser.isActive) {
@@ -95,11 +100,14 @@ const authenticate = async (req, res, next) => {
     return res.status(401).json({ error: 'User account not found or session has expired. Please sign in again.' });
   } catch (err) {
     if (err.name === 'TokenExpiredError') {
+      console.info('[Auth JWT] Expired token rejected');
       return res.status(401).json({ error: 'Authentication session expired. Please sign in again.' });
     }
     if (err.name === 'JsonWebTokenError') {
+      console.warn('[Auth JWT] Invalid token rejected:', err.message);
       return res.status(401).json({ error: 'Invalid authentication token.' });
     }
+    console.error('[Auth Middleware Unexpected Error]', err.name, err.message);
     return res.status(500).json({ error: 'Authentication verification failure.' });
   }
 };

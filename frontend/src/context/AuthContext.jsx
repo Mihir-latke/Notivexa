@@ -48,6 +48,7 @@ export function AuthProvider({ children }) {
   }
 
   const logout = () => {
+    api.post('/auth/logout').catch(() => {})
     localStorage.removeItem('ntv_token')
     localStorage.removeItem('ntv_user')
     setUser(null)

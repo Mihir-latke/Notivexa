@@ -38,6 +38,7 @@ export default function Register() {
     setInlineError('')
 
     if (!form.name.trim()) { toast.error('Please enter your full name'); return }
+    if (form.name.trim().length < 2) { toast.error('Full name must be at least 2 characters'); return }
     if (!form.email.trim()) { toast.error('Please enter your email address'); return }
     
     const pwCheck = checkPasswordStrength(form.password)
@@ -92,7 +93,13 @@ export default function Register() {
             toast.success(`Welcome to Notivexa, ${form.name}! 📖`)
             navigate('/dashboard')
             return
-          } catch {
+          } catch (loginErr) {
+            if (loginErr?.response?.status >= 500) {
+              const serverMsg = loginErr?.response?.data?.error || 'Server error while verifying account.'
+              setInlineError(serverMsg)
+              if (!loginErr._toastShown) toast.error(serverMsg)
+              return
+            }
             // Fall through to standard duplicate-account prompt if credentials don't match
           }
         }
@@ -102,7 +109,9 @@ export default function Register() {
       } else {
         const msg = err?.response?.data?.error || 'Registration could not be completed. Please try again.'
         setInlineError(msg)
-        toast.error(msg)
+        if (!err?._toastShown) {
+          toast.error(msg)
+        }
       }
     } finally {
       submittingRef.current = false

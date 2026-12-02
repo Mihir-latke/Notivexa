@@ -25,6 +25,25 @@ function maskEmail(email) {
 
 const isDbConnected = () => mongoose.connection.readyState === 1;
 
+function getBody(req) {
+  return req && req.body && typeof req.body === 'object' && !Array.isArray(req.body)
+    ? req.body
+    : {};
+}
+
+function isDatabaseError(err) {
+  if (!err) return false;
+  const name = String(err.name || '');
+  const msg = String(err.message || '');
+  return (
+    name.includes('MongoServerSelectionError') ||
+    name.includes('MongoNetworkError') ||
+    name.includes('MongoNotConnectedError') ||
+    name.includes('MongoTimeoutError') ||
+    (name === 'MongooseError' && /initial connection|buffering timed out|Client must be connected/i.test(msg))
+  );
+}
+
 const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 const REGISTER_IDEMPOTENCY_TTL_MS = 5 * 60 * 1000;
@@ -79,7 +98,7 @@ function setIdempotentRegistration(key, normEmail, passwordDigest, payload) {
 exports.register = async (req, res, next) => {
   try {
     await ensureDbState(10000);
-    const { name, email, password, institution, preferredLanguage } = req.body;
+    const { name, email, password, institution, preferredLanguage } = getBody(req);
     if (!name || !email || !password) {
       return res.status(400).json({ error: 'Name, email, and password are required.' });
     }
@@ -102,6 +121,11 @@ exports.register = async (req, res, next) => {
     if (!pwCheck.valid) {
       return res.status(400).json({ error: pwCheck.message });
     }
+
+    const safeInstitution = typeof institution === 'string' ? institution.trim().slice(0, 200) : '';
+    const safePreferredLang = (typeof preferredLanguage === 'string' && preferredLanguage.trim())
+      ? preferredLanguage.trim().slice(0, 50)
+      : 'English';
 
     const idempotencyKey = resolveIdempotencyKey(req);
     const passwordDigest = hashSubmissionSecret(password);
@@ -130,6 +154,7 @@ exports.register = async (req, res, next) => {
       if (isDbConnected()) {
         const existing = await User.findOne({ email: normEmail });
         if (existing) {
+          console.info(`[Auth Register Conflict] ${maskEmail(normEmail)} already registered in MongoDB`);
           return { status: 409, body: { error: 'Email is already registered. Please sign in.' } };
         }
         if (allowLocalSync) {
@@ -144,8 +169,8 @@ exports.register = async (req, res, next) => {
           email: normEmail,
           password,
           role: assignedRole,
-          institution: institution ? institution.trim() : '',
-          preferredLanguage: preferredLanguage ? preferredLanguage.trim() : 'English',
+          institution: safeInstitution,
+          preferredLanguage: safePreferredLang,
           isActive: true,
           mfaEnabled: false
         });
@@ -174,15 +199,17 @@ exports.register = async (req, res, next) => {
           user: user.toJSON()
         };
         setIdempotentRegistration(idempotencyKey, normEmail, passwordDigest, payload);
+        console.info(`[Auth Register] Account created for ${maskEmail(normEmail)}`);
         return { status: 201, body: payload };
       }
 
       // 2. If MongoDB is not connected, use the autonomous local database store (or reject in production)
       if (process.env.NODE_ENV === 'production' && process.env.ALLOW_DEMO_MODE !== 'true') {
+        console.error(`[Auth Register Error] MongoDB unavailable in production for ${maskEmail(normEmail)}`);
         return { status: 503, body: { error: 'Database service is currently unavailable. Please try again shortly.' } };
       }
 
-      console.log(`[Auth] MongoDB not connected: Registering "${normEmail}" in autonomous local store`);
+      console.log(`[Auth] MongoDB not connected: Registering "${maskEmail(normEmail)}" in autonomous local store`);
       const existingLocal = localStore.findUserByEmail(normEmail);
       if (existingLocal) {
         return { status: 409, body: { error: 'Email is already registered. Please sign in.' } };
@@ -193,8 +220,8 @@ exports.register = async (req, res, next) => {
         email: normEmail,
         password,
         role: assignedRole,
-        institution: institution ? institution.trim() : '',
-        preferredLanguage: preferredLanguage ? preferredLanguage.trim() : 'English'
+        institution: safeInstitution,
+        preferredLanguage: safePreferredLang
       });
 
       // Trigger background attempt to connect & sync to MongoDB Atlas
@@ -227,6 +254,11 @@ exports.register = async (req, res, next) => {
     if (err.code === 11000) {
       return res.status(409).json({ error: 'Email is already registered. Please sign in.' });
     }
+    if (isDatabaseError(err)) {
+      console.error(`[Auth Register DB Error] ${err.name}: ${err.message}`);
+      return res.status(503).json({ error: 'Database service is temporarily unavailable. Please try again shortly.' });
+    }
+    console.error(`[Auth Register Unexpected Error] ${err.name}: ${err.message}`);
     next(err);
   }
 };
@@ -235,13 +267,18 @@ exports.login = async (req, res, next) => {
   try {
     await ensureDbState(10000);
 
-    const { email, password } = req.body;
+    const { email, password } = getBody(req);
     if (!email || !password) {
       return res.status(400).json({ error: 'Email and password are required.' });
     }
-    if (typeof email !== 'string') return res.status(400).json({ error: 'Please provide a valid email address.' });
+    if (typeof email !== 'string' || typeof password !== 'string') {
+      return res.status(400).json({ error: 'Email and password must be valid text.' });
+    }
 
     const normEmail = email.toLowerCase().trim();
+    if (!EMAIL_REGEX.test(normEmail) || normEmail.length > 255) {
+      return res.status(400).json({ error: 'Please provide a valid email address.' });
+    }
 
     // 1. Try MongoDB if connected
     if (isDbConnected()) {
@@ -250,6 +287,7 @@ exports.login = async (req, res, next) => {
         const isMatch = await user.comparePassword(password);
         if (isMatch) {
           if (!user.isActive) {
+            console.warn(`[Auth Login Blocked] Inactive account: ${maskEmail(normEmail)}`);
             return res.status(403).json({ error: 'Account has been deactivated. Please contact support.' });
           }
 
@@ -262,7 +300,8 @@ exports.login = async (req, res, next) => {
 
             const emailRes = await emailService.sendMfaOtp(normEmail, user.name, otp);
             if (!emailRes.success && process.env.NODE_ENV !== 'test') {
-              return res.status(500).json({ error: emailRes.error || 'Failed to send two-factor verification code.' });
+              console.error(`[Auth Login MFA Email Error] ${maskEmail(normEmail)}: ${emailRes.error}`);
+              return res.status(503).json({ error: emailRes.error || 'Email service is temporarily unavailable to send verification code.' });
             }
 
             const tempToken = signMfaToken(user._id);
@@ -275,12 +314,14 @@ exports.login = async (req, res, next) => {
             });
           }
 
+          console.info(`[Auth Login] Success for ${maskEmail(normEmail)}`);
           return res.json({
             success: true,
             token: signToken(user._id),
             user
           });
         }
+        console.info(`[Auth Login Fail] Incorrect password for ${maskEmail(normEmail)}`);
       }
 
       // If user registered in localStore before DB connected, find and migrate securely using stored hash!
@@ -312,35 +353,37 @@ exports.login = async (req, res, next) => {
             };
             await User.collection.insertOne(doc);
             const syncedUser = await User.findById(uid);
-            console.log(`[Auth Login] Auto-migrated local user to MongoDB Atlas: ${normEmail}`);
+            console.log(`[Auth Login] Auto-migrated local user to MongoDB Atlas: ${maskEmail(normEmail)}`);
 
-            if (syncedUser.mfaEnabled) {
-              const otp = generateOtp();
-              const otpHash = hashOtp(otp);
-              syncedUser.mfaOtp = otpHash;
-              syncedUser.mfaOtpExpires = new Date(Date.now() + 5 * 60 * 1000);
-              await syncedUser.save();
+            if (syncedUser) {
+              if (syncedUser.mfaEnabled) {
+                const otp = generateOtp();
+                const otpHash = hashOtp(otp);
+                syncedUser.mfaOtp = otpHash;
+                syncedUser.mfaOtpExpires = new Date(Date.now() + 5 * 60 * 1000);
+                await syncedUser.save();
 
-              const emailRes = await emailService.sendMfaOtp(normEmail, syncedUser.name, otp);
-              if (!emailRes.success && process.env.NODE_ENV !== 'test') {
-                return res.status(500).json({ error: emailRes.error || 'Failed to send two-factor verification code.' });
+                const emailRes = await emailService.sendMfaOtp(normEmail, syncedUser.name, otp);
+                if (!emailRes.success && process.env.NODE_ENV !== 'test') {
+                  return res.status(503).json({ error: emailRes.error || 'Email service is temporarily unavailable to send verification code.' });
+                }
+
+                const tempToken = signMfaToken(syncedUser._id);
+                return res.json({
+                  success: true,
+                  mfaRequired: true,
+                  tempToken,
+                  email: maskEmail(normEmail),
+                  message: 'Two-factor authentication code sent to your email.'
+                });
               }
 
-              const tempToken = signMfaToken(syncedUser._id);
               return res.json({
                 success: true,
-                mfaRequired: true,
-                tempToken,
-                email: maskEmail(normEmail),
-                message: 'Two-factor authentication code sent to your email.'
+                token: signToken(syncedUser._id),
+                user: syncedUser
               });
             }
-
-            return res.json({
-              success: true,
-              token: signToken(syncedUser._id),
-              user: syncedUser
-            });
           } catch (migrateErr) {
             console.warn('[Auth Auto-Migration Warn]', migrateErr.message);
           }
@@ -354,7 +397,7 @@ exports.login = async (req, res, next) => {
             localStore.setMfaOtp(localUser._id || localUser.id, otpHash, new Date(Date.now() + 5 * 60 * 1000));
             const emailRes = await emailService.sendMfaOtp(normEmail, localUser.name, otp);
             if (!emailRes.success && process.env.NODE_ENV !== 'test') {
-              return res.status(500).json({ error: emailRes.error || 'Failed to send two-factor verification code.' });
+              return res.status(503).json({ error: emailRes.error || 'Email service is temporarily unavailable to send verification code.' });
             }
 
             const tempToken = signMfaToken(localUser._id || localUser.id);
@@ -375,11 +418,15 @@ exports.login = async (req, res, next) => {
         }
       }
 
+      if (!user) {
+        console.info(`[Auth Login Fail] Unregistered email: ${maskEmail(normEmail)}`);
+      }
       return res.status(401).json({ error: 'Invalid email or password.' });
     }
 
     // 2. Fallback to local store when DB disconnected
     if (process.env.NODE_ENV === 'production' && process.env.ALLOW_DEMO_MODE !== 'true') {
+      console.error(`[Auth Login Error] MongoDB unavailable in production for ${maskEmail(normEmail)}`);
       return res.status(503).json({ error: 'Database service is currently unavailable. Please try again shortly.' });
     }
 
@@ -397,7 +444,7 @@ exports.login = async (req, res, next) => {
           localStore.setMfaOtp(localUser._id || localUser.id, otpHash, new Date(Date.now() + 5 * 60 * 1000));
           const emailRes = await emailService.sendMfaOtp(normEmail, localUser.name, otp);
           if (!emailRes.success && process.env.NODE_ENV !== 'test') {
-            return res.status(500).json({ error: emailRes.error || 'Failed to send two-factor verification code.' });
+            return res.status(503).json({ error: emailRes.error || 'Email service is temporarily unavailable to send verification code.' });
           }
 
           const tempToken = signMfaToken(localUser._id || localUser.id);
@@ -428,15 +475,20 @@ exports.login = async (req, res, next) => {
     if (err.code === 11000) {
       return res.status(409).json({ error: 'Email is already registered. Please sign in.' });
     }
+    if (isDatabaseError(err)) {
+      console.error(`[Auth Login DB Error] ${err.name}: ${err.message}`);
+      return res.status(503).json({ error: 'Database service is temporarily unavailable. Please try again shortly.' });
+    }
+    console.error(`[Auth Login Unexpected Error] ${err.name}: ${err.message}`);
     next(err);
   }
 };
 
 exports.verifyMfa = async (req, res, next) => {
   try {
-    await ensureDbState(4000);
-    const { tempToken, otp } = req.body;
-    if (!tempToken || !otp) {
+    await ensureDbState(10000);
+    const { tempToken, otp } = getBody(req);
+    if (!tempToken || !otp || typeof tempToken !== 'string' || typeof otp !== 'string') {
       return res.status(400).json({ error: 'Session token and 6-digit verification code are required.' });
     }
 
@@ -488,15 +540,16 @@ exports.verifyMfa = async (req, res, next) => {
 
     return res.status(404).json({ error: 'User account not found.' });
   } catch (err) {
+    if (isDatabaseError(err)) return res.status(503).json({ error: 'Database service is temporarily unavailable.' });
     next(err);
   }
 };
 
 exports.resendMfaOtp = async (req, res, next) => {
   try {
-    await ensureDbState(4000);
-    const { tempToken } = req.body;
-    if (!tempToken) {
+    await ensureDbState(10000);
+    const { tempToken } = getBody(req);
+    if (!tempToken || typeof tempToken !== 'string') {
       return res.status(400).json({ error: 'Session token is required.' });
     }
 
@@ -519,7 +572,7 @@ exports.resendMfaOtp = async (req, res, next) => {
 
         const emailRes = await emailService.sendMfaOtp(user.email, user.name, otp);
         if (!emailRes.success && process.env.NODE_ENV !== 'test') {
-          return res.status(500).json({ error: emailRes.error || 'Failed to resend verification code.' });
+          return res.status(503).json({ error: emailRes.error || 'Email service is temporarily unavailable to resend verification code.' });
         }
 
         const newTempToken = signMfaToken(user._id);
@@ -537,7 +590,7 @@ exports.resendMfaOtp = async (req, res, next) => {
       localStore.setMfaOtp(userId, otpHash, expiresAt);
       const emailRes = await emailService.sendMfaOtp(localUser.email, localUser.name, otp);
       if (!emailRes.success && process.env.NODE_ENV !== 'test') {
-        return res.status(500).json({ error: emailRes.error || 'Failed to resend verification code.' });
+        return res.status(503).json({ error: emailRes.error || 'Email service is temporarily unavailable to resend verification code.' });
       }
 
       const newTempToken = signMfaToken(userId);
@@ -557,8 +610,8 @@ exports.resendMfaOtp = async (req, res, next) => {
 
 exports.forgotPassword = async (req, res, next) => {
   try {
-    await ensureDbState(4000);
-    const { email } = req.body;
+    await ensureDbState(10000);
+    const { email } = getBody(req);
     if (!email || typeof email !== 'string') {
       return res.status(400).json({ error: 'Please enter a valid email address.' });
     }
@@ -596,10 +649,10 @@ exports.forgotPassword = async (req, res, next) => {
       }
     }
 
-    // If account was found and email sending failed, return the exact error
+    // If account was found and email sending failed, return service unavailable
     if (userFound && emailResult && !emailResult.success && process.env.NODE_ENV !== 'test') {
-      return res.status(500).json({
-        error: emailResult.error || 'Failed to send verification email to your inbox.'
+      return res.status(503).json({
+        error: emailResult.error || 'Email delivery service is temporarily unavailable.'
       });
     }
 
@@ -609,15 +662,16 @@ exports.forgotPassword = async (req, res, next) => {
       message: 'Verification code sent to your email inbox.'
     });
   } catch (err) {
+    if (isDatabaseError(err)) return res.status(503).json({ error: 'Database service is temporarily unavailable.' });
     next(err);
   }
 };
 
 exports.verifyResetOtp = async (req, res, next) => {
   try {
-    await ensureDbState(4000);
-    const { email, otp } = req.body;
-    if (!email || !otp) {
+    await ensureDbState(10000);
+    const { email, otp } = getBody(req);
+    if (!email || !otp || typeof email !== 'string' || typeof otp !== 'string') {
       return res.status(400).json({ error: 'Email and 6-digit verification code are required.' });
     }
 
@@ -651,9 +705,9 @@ exports.verifyResetOtp = async (req, res, next) => {
 
 exports.resetPassword = async (req, res, next) => {
   try {
-    await ensureDbState(4000);
-    const { email, otp, newPassword } = req.body;
-    if (!email || !otp || !newPassword) {
+    await ensureDbState(10000);
+    const { email, otp, newPassword } = getBody(req);
+    if (!email || !otp || !newPassword || typeof email !== 'string' || typeof otp !== 'string' || typeof newPassword !== 'string') {
       return res.status(400).json({ error: 'Email, verification code, and new password are required.' });
     }
 
@@ -718,9 +772,9 @@ exports.resetPassword = async (req, res, next) => {
 
 exports.toggleMfa = async (req, res, next) => {
   try {
-    await ensureDbState(4000);
+    await ensureDbState(10000);
     const userId = req.user?.id || req.user?._id;
-    const { enabled } = req.body;
+    const { enabled } = getBody(req);
     const isEnabled = Boolean(enabled);
 
     if (isDbConnected() && mongoose.Types.ObjectId.isValid(userId)) {
@@ -758,6 +812,7 @@ exports.toggleMfa = async (req, res, next) => {
 
 exports.getProfile = async (req, res, next) => {
   try {
+    await ensureDbState(10000);
     const userId = req.user?.id || req.user?._id;
     if (isDbConnected() && mongoose.Types.ObjectId.isValid(userId)) {
       const user = await User.findById(userId);
@@ -776,14 +831,16 @@ exports.getProfile = async (req, res, next) => {
     if (err.code === 11000) {
       return res.status(409).json({ error: 'Email is already registered. Please sign in.' });
     }
+    if (isDatabaseError(err)) return res.status(503).json({ error: 'Database service is temporarily unavailable.' });
     next(err);
   }
 };
 
 exports.updateProfile = async (req, res, next) => {
   try {
+    await ensureDbState(10000);
     const userId = req.user?.id || req.user?._id;
-    const { name, institution, preferredLanguage, defaultOutputLanguage } = req.body;
+    const { name, institution, preferredLanguage, defaultOutputLanguage } = getBody(req);
     const safeUpdates = {};
     if (name && typeof name === 'string') safeUpdates.name = name.trim();
     if (institution !== undefined) safeUpdates.institution = typeof institution === 'string' ? institution.trim() : '';
@@ -805,14 +862,19 @@ exports.updateProfile = async (req, res, next) => {
     if (err.code === 11000) {
       return res.status(409).json({ error: 'Email is already registered. Please sign in.' });
     }
+    if (isDatabaseError(err)) return res.status(503).json({ error: 'Database service is temporarily unavailable.' });
     next(err);
   }
 };
 
 exports.changePassword = async (req, res, next) => {
   try {
+    await ensureDbState(10000);
     const userId = req.user?.id || req.user?._id;
-    const { currentPassword, newPassword } = req.body;
+    const { currentPassword, newPassword } = getBody(req);
+    if (!currentPassword || typeof currentPassword !== 'string') {
+      return res.status(400).json({ error: 'Current password is required.' });
+    }
     if (!newPassword || typeof newPassword !== 'string') {
       return res.status(400).json({ error: 'New password is required.' });
     }

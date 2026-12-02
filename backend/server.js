@@ -19,22 +19,35 @@ fs.mkdirSync(path.join(__dirname, 'data'), { recursive: true });
 
 // Resolve and enforce cryptographically secure JWT Secret
 const crypto = require('crypto');
-if (!process.env.JWT_SECRET || process.env.JWT_SECRET === 'notivexa_secret' || process.env.JWT_SECRET.trim().length < 16) {
+const rawJwtSecret = (process.env.JWT_SECRET || '').trim();
+const hasPersistentJwtSecret = Boolean(
+  rawJwtSecret &&
+  rawJwtSecret !== 'notivexa_secret' &&
+  rawJwtSecret.length >= 16
+);
+if (!hasPersistentJwtSecret) {
   if (process.env.NODE_ENV === 'production') {
     const runtimeSecret = crypto.randomBytes(32).toString('hex');
     process.env.JWT_SECRET = runtimeSecret;
-    console.warn('⚠️  SECURITY NOTICE: JWT_SECRET was not found in environment.');
-    console.warn('🔑 Automatically provisioned a secure 64-char cryptographic secret for this runtime session.');
-    console.warn('👉 To persist user sessions across server redeploys, set JWT_SECRET in Render Dashboard -> Environment.');
+    console.warn('⚠️  SECURITY NOTICE: JWT_SECRET was not found or invalid in environment.');
+    console.warn('🔑 Provisioned a secure 64-char cryptographic secret for this runtime session.');
+    console.warn('👉 Set JWT_SECRET (>= 32 chars) in Render Dashboard -> Environment to persist sessions across restarts.');
   } else {
     process.env.JWT_SECRET = 'notivexa_dev_jwt_secret_key_minimum_32_characters_for_local_testing';
   }
+} else if (process.env.NODE_ENV === 'production' && rawJwtSecret.length < 32) {
+  console.warn('⚠️  SECURITY NOTICE: Configured JWT_SECRET is shorter than recommended 32 characters.');
 }
 
-// Fallback MongoDB Atlas Cluster if not provided in cloud environment variables
-const DEFAULT_ATLAS_URI = 'mongodb+srv://Notivexa:Notivexa@cluster0.t09sptg.mongodb.net/notivexa?retryWrites=true&w=majority&appName=Cluster0';
-if (!process.env.MONGODB_URI || process.env.MONGODB_URI.trim() === '') {
-  process.env.MONGODB_URI = DEFAULT_ATLAS_URI;
+// Validate production MONGODB_URI without hardcoding credentials or falling back to localhost
+if (process.env.NODE_ENV === 'production') {
+  const rawMongo = (process.env.MONGODB_URI || '').trim();
+  const isLocalHost = /^mongodb(?:\+srv)?:\/\/(?:[^@]+@)?(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\])/i.test(rawMongo);
+  if (!rawMongo) {
+    console.error('❌ [DB Config Error] MONGODB_URI is not set in Render environment variables.');
+  } else if (isLocalHost) {
+    console.error('❌ [DB Config Error] MONGODB_URI points to localhost, which is invalid in production.');
+  }
 }
 
 // Security headers
@@ -386,6 +399,21 @@ app.get('/uploads/:filename', (req, res, next) => {
 });
 
 // Routes
+const { ensureDbState, startMongoManager, resolveMongoUri, isDatabaseConfigured, maskMongoUri } = require('./utils/dbSync');
+
+// Ensure MongoDB connection completes before processing DB-backed requests
+app.use('/api', async (req, res, next) => {
+  if (req.path === '/health' || req.path === '/setup') return next();
+  const ready = await ensureDbState(12000);
+  if (!ready && process.env.NODE_ENV === 'production' && process.env.ALLOW_DEMO_MODE !== 'true') {
+    console.error(`[DB Unavailable] Rejecting ${req.method} ${req.originalUrl}: readyState=${mongoose.connection.readyState}`);
+    return res.status(503).json({
+      error: 'Database service is connecting or unavailable. Please check MONGODB_URI and try again shortly.'
+    });
+  }
+  next();
+});
+
 const aiLimiter = rateLimit({ windowMs: 60 * 1000, max: 30 });
 const authLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
@@ -431,6 +459,12 @@ app.get('/api/setup', (req, res) => {
     hasAI: Boolean(status.gemini || status.groq || status.claude),
     hasTTS: Boolean(status.googleTTS || status.elevenLabs),
     edgeTTS: true,
+    database: {
+      configured: isDatabaseConfigured(),
+      connected: mongoose.connection.readyState === 1,
+      setupRequired: !isDatabaseConfigured() && process.env.NODE_ENV !== 'production'
+    },
+    jwtConfigured: hasPersistentJwtSecret,
     instructions,
     freeAPIs: [
       { name: 'Google Gemini (FREE)', url: 'https://aistudio.google.com', envKey: 'GEMINI_API_KEY', description: 'Free Gemini 3.8 Flash AI' },
@@ -474,11 +508,31 @@ if (fs.existsSync(distPath)) {
   });
 }
 
-// Error handler
+function isDatabaseConnectionError(err) {
+  if (!err) return false;
+  const name = String(err.name || '');
+  const msg = String(err.message || '');
+  return (
+    name.includes('MongoServerSelectionError') ||
+    name.includes('MongoNetworkError') ||
+    name.includes('MongoNotConnectedError') ||
+    name.includes('MongoTimeoutError') ||
+    (name === 'MongooseError' && /initial connection|buffering timed out|Client must be connected/i.test(msg))
+  );
+}
+
+// Centralized Error Handler
 app.use((req, res, next) => res.status(404).json({ error: `Route not found: ${req.originalUrl}` }));
 app.use((err, req, res, next) => {
-  console.error('[ERROR]', err.message);
+  const safeMsg = maskMongoUri(String(err.message || 'Unknown error'));
+  const isProd = process.env.NODE_ENV === 'production';
+
+  if (err.type === 'entity.parse.failed' || (err instanceof SyntaxError && err.status === 400)) {
+    console.warn(`[WARN 400] ${req.method} ${req.originalUrl}: Invalid JSON body`);
+    return res.status(400).json({ error: 'Invalid JSON request payload.' });
+  }
   if (err.message && err.message.includes('CORS blocked')) {
+    console.warn(`[WARN 403] ${req.method} ${req.originalUrl}: ${safeMsg}`);
     return res.status(403).json({ error: err.message });
   }
   if (err.code === 'LIMIT_FILE_SIZE') {
@@ -487,10 +541,36 @@ app.use((err, req, res, next) => {
     const label = maxMb >= 1024 ? (maxMb / 1024).toFixed(0) + ' GB' : maxMb + ' MB';
     return res.status(400).json({ error: 'File too large. Maximum file size is ' + label + '.' });
   }
+  if (err.name === 'ValidationError') {
+    const details = Object.values(err.errors || {}).map(e => e.message).filter(Boolean).join(', ');
+    console.warn(`[WARN 400] ${req.method} ${req.originalUrl} ValidationError: ${details || safeMsg}`);
+    return res.status(400).json({ error: details || 'Invalid request data.' });
+  }
+  if (err.name === 'CastError') {
+    console.warn(`[WARN 400] ${req.method} ${req.originalUrl} CastError: ${safeMsg}`);
+    return res.status(400).json({ error: 'Invalid identifier format.' });
+  }
+  if (err.code === 11000) {
+    console.warn(`[WARN 409] ${req.method} ${req.originalUrl} Duplicate key error`);
+    return res.status(409).json({ error: 'Resource already exists.' });
+  }
+  if (err.name === 'JsonWebTokenError' || err.name === 'TokenExpiredError') {
+    console.warn(`[WARN 401] ${req.method} ${req.originalUrl} JWT error: ${safeMsg}`);
+    return res.status(401).json({ error: 'Invalid or expired authentication token.' });
+  }
+  if (isDatabaseConnectionError(err)) {
+    console.error(`[ERROR 503 DB] ${req.method} ${req.originalUrl} (${err.name}): ${safeMsg}`);
+    return res.status(503).json({ error: 'Database service is temporarily unavailable. Please try again shortly.' });
+  }
+
   const status = err.status || 500;
-  const message = process.env.NODE_ENV === 'production' && status === 500
+  console.error(`[ERROR ${status}] ${req.method} ${req.originalUrl} (${err.name || 'Error'}): ${safeMsg}`);
+  if (!isProd && err.stack) {
+    console.error(maskMongoUri(err.stack));
+  }
+  const message = isProd && status === 500
     ? 'Internal server error'
-    : (err.message || 'Internal server error');
+    : (safeMsg || 'Internal server error');
   res.status(status).json({ error: message });
 });
 
@@ -498,16 +578,25 @@ app.use((err, req, res, next) => {
 const PORT = process.env.PORT || 5000;
 mongoose.set('bufferCommands', false);
 
-const { startMongoManager, resolveMongoUri, isDatabaseConfigured } = require('./utils/dbSync');
 const effectiveMongoUri = resolveMongoUri(process.env.MONGODB_URI);
+let initialDbPromise = Promise.resolve(false);
 if (effectiveMongoUri) {
-  startMongoManager(effectiveMongoUri);
+  initialDbPromise = startMongoManager(effectiveMongoUri);
+} else if (process.env.NODE_ENV === 'production') {
+  console.error('❌ [DB Fatal Config] Starting in degraded mode without valid production MONGODB_URI.');
 } else {
   console.warn('⚠️  Starting server without MongoDB. Local storage will be used.');
 }
 
 let server = null;
-if (require.main === module) {
+async function startServer() {
+  if (effectiveMongoUri) {
+    // Wait for initial MongoDB Atlas handshake before opening HTTP traffic (bounded so Render port scan never times out)
+    await Promise.race([
+      initialDbPromise,
+      new Promise(resolve => setTimeout(resolve, 12000))
+    ]);
+  }
   server = app.listen(PORT, '0.0.0.0', () => console.log(`🚀 Notivexa running on http://localhost:${PORT}`));
   // Keep sockets open longer than Render / Cloudflare reverse proxies (prevents net::ERR_CONNECTION_CLOSED)
   server.keepAliveTimeout = 120 * 1000;
@@ -515,7 +604,15 @@ if (require.main === module) {
   server.requestTimeout = 300 * 1000;
 
   process.on('unhandledRejection', (reason) => {
-    console.error('[UnhandledRejection]', reason && reason.stack ? reason.stack : reason);
+    const msg = reason && reason.stack ? reason.stack : String(reason || '');
+    console.error('[UnhandledRejection]', maskMongoUri(msg));
+  });
+}
+
+if (require.main === module) {
+  startServer().catch(err => {
+    console.error('[Startup Fatal Error]', maskMongoUri(err?.message || String(err)));
+    process.exit(1);
   });
 }
 

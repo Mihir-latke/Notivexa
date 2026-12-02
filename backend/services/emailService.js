@@ -7,10 +7,10 @@ const recentOtpStore = new Map();
  * Creates SMTP transport based on environment variables (Outlook, Yahoo, Gmail, Brevo, or custom SMTP).
  */
 function getTransporter() {
-  const user = (process.env.SMTP_USER || 'notivexahelp@gmail.com').trim();
-  const pass = (process.env.SMTP_PASS || 'yqxjksspbyhazujy').trim();
+  const user = (process.env.SMTP_USER || '').trim();
+  const pass = (process.env.SMTP_PASS || '').trim();
   const service = (process.env.SMTP_SERVICE || '').trim().toLowerCase();
-  let host = (process.env.SMTP_HOST || 'smtp.gmail.com').trim();
+  let host = (process.env.SMTP_HOST || '').trim();
   const port = parseInt(process.env.SMTP_PORT || '587', 10);
   const secure = process.env.SMTP_SECURE === 'true' || port === 465;
 
@@ -70,8 +70,8 @@ function getTransporter() {
  * Checks whether SMTP is configured with valid user and pass.
  */
 function isSmtpConfigured() {
-  const user = (process.env.SMTP_USER || 'notivexahelp@gmail.com').trim();
-  const pass = (process.env.SMTP_PASS || 'yqxjksspbyhazujy').trim();
+  const user = (process.env.SMTP_USER || '').trim();
+  const pass = (process.env.SMTP_PASS || '').trim();
   return Boolean(user && pass);
 }
 
@@ -100,7 +100,7 @@ async function sendEmail({ to, subject, text, html, otp, type = 'general' }) {
     };
   }
 
-  const senderUser = (process.env.SMTP_USER || 'notivexahelp@gmail.com').trim();
+  const senderUser = (process.env.SMTP_USER || '').trim();
   const from = process.env.EMAIL_FROM || process.env.SMTP_FROM || `"Notivexa Security" <${senderUser}>`;
 
   try {

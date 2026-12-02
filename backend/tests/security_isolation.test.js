@@ -186,16 +186,19 @@ describe('Notivexa Security, Isolation & Multi-tenant Authorization Suite', () =
       }
     });
 
-    it('resolveMongoUri in production falls back to configured Atlas cluster if MONGODB_URI is unconfigured', () => {
+    it('resolveMongoUri in production returns null when MONGODB_URI is unconfigured, placeholder, or localhost', () => {
       const origEnv = process.env.NODE_ENV;
       const origUri = process.env.MONGODB_URI;
       try {
         process.env.NODE_ENV = 'production';
         delete process.env.MONGODB_URI;
-        expect(resolveMongoUri()).toContain('mongodb.net');
+        expect(resolveMongoUri()).toBeNull();
 
         process.env.MONGODB_URI = 'mongodb+srv://user:<password>@cluster0.xxxxx.mongodb.net/notivexa';
-        expect(resolveMongoUri()).toContain('mongodb.net');
+        expect(resolveMongoUri()).toBeNull();
+
+        process.env.MONGODB_URI = 'mongodb://127.0.0.1:27017/notivexa';
+        expect(resolveMongoUri()).toBeNull();
       } finally {
         process.env.NODE_ENV = origEnv;
         process.env.MONGODB_URI = origUri;

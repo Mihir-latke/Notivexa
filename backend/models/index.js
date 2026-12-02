@@ -25,11 +25,17 @@ const userSchema = new mongoose.Schema({
 
 userSchema.pre('save', async function(next) {
   if (!this.isModified('password')) return next();
+  if (typeof this.password !== 'string' || !this.password) {
+    return next(new Error('Password must be a non-empty string.'));
+  }
   this.password = await bcrypt.hash(this.password, 12);
   next();
 });
 
-userSchema.methods.comparePassword = function(p) {
+userSchema.methods.comparePassword = async function(p) {
+  if (typeof p !== 'string' || typeof this.password !== 'string' || !this.password) {
+    return false;
+  }
   return bcrypt.compare(p, this.password);
 };
 
