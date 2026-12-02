@@ -248,4 +248,67 @@ describe('Notivexa Auth Regression & HTTP 500 Prevention Suite (12 Scenarios)', 
     expect(reLoginRes.status).toBe(200);
     expect(typeof reLoginRes.body.token).toBe('string');
   });
+
+  it('13. Enforces >=32 char production JWT_SECRET, rejects expired tokens, guards malformed /https: paths, and exposes safe /api/health', async () => {
+    const jwt = require('jsonwebtoken');
+    const { validateJwtSecret, getJwtSecret } = require('../middleware/auth');
+
+    // Strong validation in production
+    expect(validateJwtSecret('', 'production').valid).toBe(false);
+    expect(validateJwtSecret('short_under_32_chars', 'production').valid).toBe(false);
+    expect(validateJwtSecret('notivexa_secret', 'production').valid).toBe(false);
+    expect(validateJwtSecret('your_jwt_secret_key_of_32_characters_plus', 'production').valid).toBe(false);
+    expect(validateJwtSecret('a'.repeat(32), 'production').valid).toBe(true);
+
+    // Must throw rather than synthesizing an ephemeral secret in production
+    const origEnv = process.env.NODE_ENV;
+    const origSecret = process.env.JWT_SECRET;
+    try {
+      process.env.NODE_ENV = 'production';
+      process.env.JWT_SECRET = 'too_short_in_prod';
+      expect(() => getJwtSecret()).toThrow(/32 characters/i);
+    } finally {
+      process.env.NODE_ENV = origEnv;
+      process.env.JWT_SECRET = origSecret;
+    }
+
+    // Expired JWT token rejected with 401
+    const expiredToken = jwt.sign({ id: userId.toString() }, origSecret, { expiresIn: -10 });
+    const expRes = await request(app)
+      .get('/api/auth/profile')
+      .set('Authorization', `Bearer ${expiredToken}`);
+    expect(expRes.status).toBe(401);
+    expect(expRes.body.error).toMatch(/expired/i);
+
+    // Malformed protocol route (/https:notivexa) must return 404, never 200
+    const badRouteRes = await request(app).get('/https:notivexa');
+    expect(badRouteRes.status).toBe(404);
+
+    // /api/health returns complete, secret-free telemetry
+    const healthRes = await request(app).get('/api/health');
+    expect(healthRes.status).toBe(200);
+    expect(healthRes.body).toHaveProperty('version');
+    expect(healthRes.body).toHaveProperty('nodeVersion');
+    expect(healthRes.body).toHaveProperty('environment');
+    expect(healthRes.body.database).toHaveProperty('connected');
+    expect(healthRes.body.email).toHaveProperty('configured');
+    expect(healthRes.body.email).toHaveProperty('provider');
+    expect(healthRes.body.auth).toHaveProperty('jwtConfigured');
+    const serialized = JSON.stringify(healthRes.body);
+    expect(serialized).not.toContain(origSecret);
+
+    // CORS verification for Render production origin vs unauthorized origin
+    const corsOk = await request(app)
+      .options('/api/auth/login')
+      .set('Origin', 'https://notivexa.onrender.com')
+      .set('Access-Control-Request-Method', 'POST');
+    expect([200, 204]).toContain(corsOk.status);
+    expect(corsOk.headers['access-control-allow-origin']).toBe('https://notivexa.onrender.com');
+
+    const corsBlocked = await request(app)
+      .options('/api/auth/login')
+      .set('Origin', 'https://evil-attacker.example')
+      .set('Access-Control-Request-Method', 'POST');
+    expect(corsBlocked.status).toBe(403);
+  });
 });

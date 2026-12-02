@@ -45,6 +45,94 @@ function isDatabaseError(err) {
 }
 
 const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+const OTP_CODE_REGEX = /^\d{6}$/;
+const MAX_OTP_ATTEMPTS = 5;
+const MFA_OTP_TTL_MS = 5 * 60 * 1000;
+const RESET_OTP_TTL_MS = 10 * 60 * 1000;
+
+function getOtpResendCooldownMs() {
+  if (process.env.OTP_RESEND_COOLDOWN_MS !== undefined) {
+    const parsed = Number(process.env.OTP_RESEND_COOLDOWN_MS);
+    return Number.isFinite(parsed) && parsed >= 0 ? parsed : 30000;
+  }
+  return process.env.NODE_ENV === 'test' ? 0 : 30000;
+}
+
+function otpHashesMatch(storedHex, candidateHex) {
+  if (typeof storedHex !== 'string' || typeof candidateHex !== 'string') return false;
+  const a = Buffer.from(storedHex, 'utf8');
+  const b = Buffer.from(candidateHex, 'utf8');
+  if (a.length !== b.length) return false;
+  return crypto.timingSafeEqual(a, b);
+}
+
+function getResendWaitSeconds(sentAt) {
+  const cooldownMs = getOtpResendCooldownMs();
+  if (!sentAt || cooldownMs <= 0) return 0;
+  const elapsed = Date.now() - new Date(sentAt).getTime();
+  if (elapsed < cooldownMs) {
+    return Math.max(1, Math.ceil((cooldownMs - elapsed) / 1000));
+  }
+  return 0;
+}
+
+async function issueMfaChallenge({ mongoUser = null, localUser = null, userId, email, name, res, isResend = false }) {
+  const existingSentAt = mongoUser?.mfaOtpSentAt || localUser?.mfaOtpSentAt;
+  if (isResend) {
+    const waitSec = getResendWaitSeconds(existingSentAt);
+    if (waitSec > 0) {
+      return res.status(429).json({
+        error: `Please wait ${waitSec}s before requesting another verification code.`
+      });
+    }
+  }
+
+  const otp = generateOtp();
+  const otpHash = hashOtp(otp);
+  const expiresAt = new Date(Date.now() + MFA_OTP_TTL_MS);
+  const sentAt = new Date();
+  const targetEmail = (email || mongoUser?.email || localUser?.email || '').toLowerCase().trim();
+  const targetName = name || mongoUser?.name || localUser?.name || 'Student';
+  const targetId = userId || mongoUser?._id || localUser?._id || localUser?.id;
+
+  if (mongoUser) {
+    mongoUser.mfaOtp = otpHash;
+    mongoUser.mfaOtpExpires = expiresAt;
+    mongoUser.mfaOtpAttempts = 0;
+    mongoUser.mfaOtpSentAt = sentAt;
+    await mongoUser.save();
+  } else if (localUser) {
+    localStore.setMfaOtp(targetId, otpHash, expiresAt);
+  }
+
+  const emailRes = await emailService.sendMfaOtp(targetEmail, targetName, otp);
+  if (!emailRes.success && process.env.NODE_ENV !== 'test') {
+    if (mongoUser) {
+      mongoUser.mfaOtp = undefined;
+      mongoUser.mfaOtpExpires = undefined;
+      mongoUser.mfaOtpAttempts = 0;
+      mongoUser.mfaOtpSentAt = undefined;
+      await mongoUser.save().catch(() => {});
+    } else if (localUser) {
+      localStore.clearMfaOtp(targetId);
+    }
+    console.error(`[Auth ${isResend ? 'Resend MFA' : 'Login MFA'} Email Error] ${maskEmail(targetEmail)}: ${emailRes.error}`);
+    return res.status(503).json({
+      error: emailRes.error || 'Email service is temporarily unavailable to send verification code.'
+    });
+  }
+
+  const tempToken = signMfaToken(targetId);
+  return res.json({
+    success: true,
+    ...(isResend ? {} : { mfaRequired: true }),
+    tempToken,
+    email: maskEmail(targetEmail),
+    message: isResend
+      ? 'A new verification code has been sent to your email.'
+      : 'Two-factor authentication code sent to your email.'
+  });
+}
 
 const REGISTER_IDEMPOTENCY_TTL_MS = 5 * 60 * 1000;
 const REGISTER_IDEMPOTENCY_MAX = 500;
@@ -297,28 +385,11 @@ exports.login = async (req, res, next) => {
           }
 
           if (user.mfaEnabled) {
-            const otp = generateOtp();
-            const otpHash = hashOtp(otp);
-            user.mfaOtp = otpHash;
-            user.mfaOtpExpires = new Date(Date.now() + 5 * 60 * 1000);
-            await user.save();
-
-            const emailRes = await emailService.sendMfaOtp(normEmail, user.name, otp);
-            if (!emailRes.success && process.env.NODE_ENV !== 'test') {
-              user.mfaOtp = undefined;
-              user.mfaOtpExpires = undefined;
-              await user.save().catch(() => {});
-              console.error(`[Auth Login MFA Email Error] ${maskEmail(normEmail)}: ${emailRes.error}`);
-              return res.status(503).json({ error: emailRes.error || 'Email service is temporarily unavailable to send verification code.' });
-            }
-
-            const tempToken = signMfaToken(user._id);
-            return res.json({
-              success: true,
-              mfaRequired: true,
-              tempToken,
-              email: maskEmail(normEmail),
-              message: 'Two-factor authentication code sent to your email.'
+            return issueMfaChallenge({
+              mongoUser: user,
+              email: normEmail,
+              name: user.name,
+              res
             });
           }
 
@@ -365,24 +436,11 @@ exports.login = async (req, res, next) => {
 
             if (syncedUser) {
               if (syncedUser.mfaEnabled) {
-                const otp = generateOtp();
-                const otpHash = hashOtp(otp);
-                syncedUser.mfaOtp = otpHash;
-                syncedUser.mfaOtpExpires = new Date(Date.now() + 5 * 60 * 1000);
-                await syncedUser.save();
-
-                const emailRes = await emailService.sendMfaOtp(normEmail, syncedUser.name, otp);
-                if (!emailRes.success && process.env.NODE_ENV !== 'test') {
-                  return res.status(503).json({ error: emailRes.error || 'Email service is temporarily unavailable to send verification code.' });
-                }
-
-                const tempToken = signMfaToken(syncedUser._id);
-                return res.json({
-                  success: true,
-                  mfaRequired: true,
-                  tempToken,
-                  email: maskEmail(normEmail),
-                  message: 'Two-factor authentication code sent to your email.'
+                return issueMfaChallenge({
+                  mongoUser: syncedUser,
+                  email: normEmail,
+                  name: syncedUser.name,
+                  res
                 });
               }
 
@@ -400,21 +458,12 @@ exports.login = async (req, res, next) => {
           delete safeUser.passwordHash;
 
           if (localUser.mfaEnabled) {
-            const otp = generateOtp();
-            const otpHash = hashOtp(otp);
-            localStore.setMfaOtp(localUser._id || localUser.id, otpHash, new Date(Date.now() + 5 * 60 * 1000));
-            const emailRes = await emailService.sendMfaOtp(normEmail, localUser.name, otp);
-            if (!emailRes.success && process.env.NODE_ENV !== 'test') {
-              return res.status(503).json({ error: emailRes.error || 'Email service is temporarily unavailable to send verification code.' });
-            }
-
-            const tempToken = signMfaToken(localUser._id || localUser.id);
-            return res.json({
-              success: true,
-              mfaRequired: true,
-              tempToken,
-              email: maskEmail(normEmail),
-              message: 'Two-factor authentication code sent to your email.'
+            return issueMfaChallenge({
+              localUser,
+              userId: localUser._id || localUser.id,
+              email: normEmail,
+              name: localUser.name,
+              res
             });
           }
 
@@ -447,21 +496,12 @@ exports.login = async (req, res, next) => {
         }
 
         if (localUser.mfaEnabled) {
-          const otp = generateOtp();
-          const otpHash = hashOtp(otp);
-          localStore.setMfaOtp(localUser._id || localUser.id, otpHash, new Date(Date.now() + 5 * 60 * 1000));
-          const emailRes = await emailService.sendMfaOtp(normEmail, localUser.name, otp);
-          if (!emailRes.success && process.env.NODE_ENV !== 'test') {
-            return res.status(503).json({ error: emailRes.error || 'Email service is temporarily unavailable to send verification code.' });
-          }
-
-          const tempToken = signMfaToken(localUser._id || localUser.id);
-          return res.json({
-            success: true,
-            mfaRequired: true,
-            tempToken,
-            email: maskEmail(normEmail),
-            message: 'Two-factor authentication code sent to your email.'
+          return issueMfaChallenge({
+            localUser,
+            userId: localUser._id || localUser.id,
+            email: normEmail,
+            name: localUser.name,
+            res
           });
         }
 
@@ -492,6 +532,95 @@ exports.login = async (req, res, next) => {
   }
 };
 
+async function verifyMongoOtpField({
+  user,
+  otpHash,
+  now,
+  otpField,
+  expiresField,
+  attemptsField,
+  sentAtField,
+  consumeOnSuccess = false
+}) {
+  if ((user[attemptsField] || 0) >= MAX_OTP_ATTEMPTS) {
+    if (user[otpField] || user[expiresField]) {
+      user[otpField] = undefined;
+      user[expiresField] = undefined;
+      await user.save();
+    }
+    return { ok: false, status: 429, error: 'Too many invalid verification attempts. Please request a new verification code.' };
+  }
+
+  if (!user[otpField] || !user[expiresField] || user[expiresField] < now) {
+    if (user[otpField] || user[expiresField]) {
+      user[otpField] = undefined;
+      user[expiresField] = undefined;
+      user[attemptsField] = 0;
+      await user.save().catch(() => {});
+    }
+    return { ok: false, status: 400, error: 'Invalid or expired verification code.' };
+  }
+
+  if (!otpHashesMatch(user[otpField], otpHash)) {
+    const attempts = (user[attemptsField] || 0) + 1;
+    user[attemptsField] = attempts;
+    if (attempts >= MAX_OTP_ATTEMPTS) {
+      user[otpField] = undefined;
+      user[expiresField] = undefined;
+      await user.save();
+      return {
+        ok: false,
+        status: 429,
+        error: 'Too many invalid verification attempts. This verification code has been invalidated; please request a new code.'
+      };
+    }
+    await user.save();
+    return { ok: false, status: 400, error: 'Invalid or expired verification code.' };
+  }
+
+  if (consumeOnSuccess) {
+    user[otpField] = undefined;
+    user[expiresField] = undefined;
+    user[attemptsField] = 0;
+    if (sentAtField) user[sentAtField] = undefined;
+  }
+  return { ok: true };
+}
+
+function verifyLocalOtpField({
+  localUser,
+  otpHash,
+  now,
+  otpField,
+  expiresField,
+  attemptsField,
+  clearFn,
+  recordFailFn
+}) {
+  if ((localUser[attemptsField] || 0) >= MAX_OTP_ATTEMPTS) {
+    return { ok: false, status: 429, error: 'Too many invalid verification attempts. Please request a new verification code.' };
+  }
+
+  if (!localUser[otpField] || !localUser[expiresField] || new Date(localUser[expiresField]) < now) {
+    clearFn();
+    return { ok: false, status: 400, error: 'Invalid or expired verification code.' };
+  }
+
+  if (!otpHashesMatch(localUser[otpField], otpHash)) {
+    const { locked } = recordFailFn(MAX_OTP_ATTEMPTS);
+    if (locked) {
+      return {
+        ok: false,
+        status: 429,
+        error: 'Too many invalid verification attempts. This verification code has been invalidated; please request a new code.'
+      };
+    }
+    return { ok: false, status: 400, error: 'Invalid or expired verification code.' };
+  }
+
+  return { ok: true };
+}
+
 exports.verifyMfa = async (req, res, next) => {
   try {
     await ensureDbState(10000);
@@ -505,19 +634,29 @@ exports.verifyMfa = async (req, res, next) => {
       return res.status(401).json({ error: 'Verification session expired or invalid. Please sign in again.' });
     }
 
+    const cleanOtp = otp.trim();
+    if (!OTP_CODE_REGEX.test(cleanOtp)) {
+      return res.status(400).json({ error: 'Invalid or expired verification code.' });
+    }
+
     const userId = decoded.id;
-    const otpHash = hashOtp(otp);
+    const otpHash = hashOtp(cleanOtp);
     const now = new Date();
 
     if (isDbConnected() && mongoose.Types.ObjectId.isValid(userId)) {
-      const user = await User.findById(userId).select('+mfaOtp +mfaOtpExpires');
+      const user = await User.findById(userId).select('+mfaOtp +mfaOtpExpires +mfaOtpAttempts +mfaOtpSentAt');
       if (user) {
-        if (!user.mfaOtp || !user.mfaOtpExpires || user.mfaOtpExpires < now || user.mfaOtp !== otpHash) {
-          return res.status(400).json({ error: 'Invalid or expired verification code.' });
-        }
-
-        user.mfaOtp = undefined;
-        user.mfaOtpExpires = undefined;
+        const check = await verifyMongoOtpField({
+          user,
+          otpHash,
+          now,
+          otpField: 'mfaOtp',
+          expiresField: 'mfaOtpExpires',
+          attemptsField: 'mfaOtpAttempts',
+          sentAtField: 'mfaOtpSentAt',
+          consumeOnSuccess: true
+        });
+        if (!check.ok) return res.status(check.status).json({ error: check.error });
         await user.save();
 
         return res.json({
@@ -530,14 +669,25 @@ exports.verifyMfa = async (req, res, next) => {
 
     const localUser = localStore.findUserById(userId);
     if (localUser) {
-      if (!localUser.mfaOtp || !localUser.mfaOtpExpires || new Date(localUser.mfaOtpExpires) < now || localUser.mfaOtp !== otpHash) {
-        return res.status(400).json({ error: 'Invalid or expired verification code.' });
-      }
+      const check = verifyLocalOtpField({
+        localUser,
+        otpHash,
+        now,
+        otpField: 'mfaOtp',
+        expiresField: 'mfaOtpExpires',
+        attemptsField: 'mfaOtpAttempts',
+        clearFn: () => localStore.clearMfaOtp(userId),
+        recordFailFn: (max) => localStore.recordFailedMfaAttempt(userId, max)
+      });
+      if (!check.ok) return res.status(check.status).json({ error: check.error });
 
-      delete localUser.mfaOtp;
-      delete localUser.mfaOtpExpires;
+      localStore.clearMfaOtp(userId);
       const safe = { ...localUser };
       delete safe.passwordHash;
+      delete safe.mfaOtp;
+      delete safe.mfaOtpExpires;
+      delete safe.mfaOtpAttempts;
+      delete safe.mfaOtpSentAt;
 
       return res.json({
         success: true,
@@ -567,54 +717,35 @@ exports.resendMfaOtp = async (req, res, next) => {
     }
 
     const userId = decoded.id;
-    const otp = generateOtp();
-    const otpHash = hashOtp(otp);
-    const expiresAt = new Date(Date.now() + 5 * 60 * 1000);
 
     if (isDbConnected() && mongoose.Types.ObjectId.isValid(userId)) {
-      const user = await User.findById(userId);
+      const user = await User.findById(userId).select('+mfaOtpSentAt');
       if (user) {
-        user.mfaOtp = otpHash;
-        user.mfaOtpExpires = expiresAt;
-        await user.save();
-
-        const emailRes = await emailService.sendMfaOtp(user.email, user.name, otp);
-        if (!emailRes.success && process.env.NODE_ENV !== 'test') {
-          user.mfaOtp = undefined;
-          user.mfaOtpExpires = undefined;
-          await user.save().catch(() => {});
-          return res.status(503).json({ error: emailRes.error || 'Email service is temporarily unavailable to resend verification code.' });
-        }
-
-        const newTempToken = signMfaToken(user._id);
-        return res.json({
-          success: true,
-          tempToken: newTempToken,
-          email: maskEmail(user.email),
-          message: 'A new verification code has been sent to your email.'
+        return issueMfaChallenge({
+          mongoUser: user,
+          email: user.email,
+          name: user.name,
+          res,
+          isResend: true
         });
       }
     }
 
     const localUser = localStore.findUserById(userId);
     if (localUser) {
-      localStore.setMfaOtp(userId, otpHash, expiresAt);
-      const emailRes = await emailService.sendMfaOtp(localUser.email, localUser.name, otp);
-      if (!emailRes.success && process.env.NODE_ENV !== 'test') {
-        return res.status(503).json({ error: emailRes.error || 'Email service is temporarily unavailable to resend verification code.' });
-      }
-
-      const newTempToken = signMfaToken(userId);
-      return res.json({
-        success: true,
-        tempToken: newTempToken,
-        email: maskEmail(localUser.email),
-        message: 'A new verification code has been sent to your email.'
+      return issueMfaChallenge({
+        localUser,
+        userId,
+        email: localUser.email,
+        name: localUser.name,
+        res,
+        isResend: true
       });
     }
 
     return res.status(404).json({ error: 'User account not found.' });
   } catch (err) {
+    if (isDatabaseError(err)) return res.status(503).json({ error: 'Database service is temporarily unavailable.' });
     next(err);
   }
 };
@@ -634,7 +765,8 @@ exports.forgotPassword = async (req, res, next) => {
 
     const otp = generateOtp();
     const otpHash = hashOtp(otp);
-    const expiresAt = new Date(Date.now() + 10 * 60 * 1000); // 10 minutes
+    const expiresAt = new Date(Date.now() + RESET_OTP_TTL_MS);
+    const sentAt = new Date();
 
     let userFound = false;
     let emailResult = null;
@@ -642,13 +774,20 @@ exports.forgotPassword = async (req, res, next) => {
     let usedLocalStore = false;
 
     if (isDbConnected()) {
-      const user = await User.findOne({ email: normEmail });
+      const user = await User.findOne({ email: normEmail }).select('+resetPasswordOtpSentAt');
       if (user) {
+        const waitSec = getResendWaitSeconds(user.resetPasswordOtpSentAt);
+        if (waitSec > 0) {
+          return res.status(429).json({
+            error: `Please wait ${waitSec}s before requesting another password reset code.`
+          });
+        }
         userFound = true;
         mongoUserDoc = user;
         user.resetPasswordOtp = otpHash;
         user.resetPasswordExpires = expiresAt;
         user.resetPasswordAttempts = 0;
+        user.resetPasswordOtpSentAt = sentAt;
         await user.save();
         emailResult = await emailService.sendPasswordResetOtp(normEmail, user.name, otp);
       }
@@ -657,6 +796,12 @@ exports.forgotPassword = async (req, res, next) => {
     if (!userFound) {
       const localUser = localStore.findUserByEmail(normEmail);
       if (localUser) {
+        const waitSec = getResendWaitSeconds(localUser.resetPasswordOtpSentAt);
+        if (waitSec > 0) {
+          return res.status(429).json({
+            error: `Please wait ${waitSec}s before requesting another password reset code.`
+          });
+        }
         userFound = true;
         usedLocalStore = true;
         localStore.setResetPasswordOtp(normEmail, otpHash, expiresAt);
@@ -669,6 +814,8 @@ exports.forgotPassword = async (req, res, next) => {
       if (mongoUserDoc) {
         mongoUserDoc.resetPasswordOtp = undefined;
         mongoUserDoc.resetPasswordExpires = undefined;
+        mongoUserDoc.resetPasswordAttempts = 0;
+        mongoUserDoc.resetPasswordOtpSentAt = undefined;
         await mongoUserDoc.save().catch(() => {});
       }
       if (usedLocalStore) {
@@ -698,30 +845,51 @@ exports.verifyResetOtp = async (req, res, next) => {
       return res.status(400).json({ error: 'Email and 6-digit verification code are required.' });
     }
 
+    const cleanOtp = otp.trim();
+    if (!OTP_CODE_REGEX.test(cleanOtp)) {
+      return res.status(400).json({ error: 'Invalid or expired verification code.' });
+    }
+
     const normEmail = email.toLowerCase().trim();
-    const otpHash = hashOtp(otp);
+    const otpHash = hashOtp(cleanOtp);
     const now = new Date();
 
     if (isDbConnected()) {
-      const user = await User.findOne({ email: normEmail }).select('+resetPasswordOtp +resetPasswordExpires');
+      const user = await User.findOne({ email: normEmail }).select('+resetPasswordOtp +resetPasswordExpires +resetPasswordAttempts');
       if (user) {
-        if (!user.resetPasswordOtp || !user.resetPasswordExpires || user.resetPasswordExpires < now || user.resetPasswordOtp !== otpHash) {
-          return res.status(400).json({ error: 'Invalid or expired verification code.' });
-        }
+        const check = await verifyMongoOtpField({
+          user,
+          otpHash,
+          now,
+          otpField: 'resetPasswordOtp',
+          expiresField: 'resetPasswordExpires',
+          attemptsField: 'resetPasswordAttempts',
+          consumeOnSuccess: false
+        });
+        if (!check.ok) return res.status(check.status).json({ error: check.error });
         return res.json({ success: true, message: 'Verification code verified successfully.' });
       }
     }
 
     const localUser = localStore.findUserByEmail(normEmail);
     if (localUser) {
-      if (!localUser.resetPasswordOtp || !localUser.resetPasswordExpires || new Date(localUser.resetPasswordExpires) < now || localUser.resetPasswordOtp !== otpHash) {
-        return res.status(400).json({ error: 'Invalid or expired verification code.' });
-      }
+      const check = verifyLocalOtpField({
+        localUser,
+        otpHash,
+        now,
+        otpField: 'resetPasswordOtp',
+        expiresField: 'resetPasswordExpires',
+        attemptsField: 'resetPasswordAttempts',
+        clearFn: () => localStore.clearResetPasswordOtp(normEmail),
+        recordFailFn: (max) => localStore.recordFailedResetOtpAttempt(normEmail, max)
+      });
+      if (!check.ok) return res.status(check.status).json({ error: check.error });
       return res.json({ success: true, message: 'Verification code verified successfully.' });
     }
 
     return res.status(400).json({ error: 'Invalid or expired verification code.' });
   } catch (err) {
+    if (isDatabaseError(err)) return res.status(503).json({ error: 'Database service is temporarily unavailable.' });
     next(err);
   }
 };
@@ -739,22 +907,32 @@ exports.resetPassword = async (req, res, next) => {
       return res.status(400).json({ error: pwCheck.message });
     }
 
+    const cleanOtp = otp.trim();
+    if (!OTP_CODE_REGEX.test(cleanOtp)) {
+      return res.status(400).json({ error: 'Invalid or expired verification code.' });
+    }
+
     const normEmail = email.toLowerCase().trim();
-    const otpHash = hashOtp(otp);
+    const otpHash = hashOtp(cleanOtp);
     const now = new Date();
     let updated = false;
 
     if (isDbConnected()) {
-      const user = await User.findOne({ email: normEmail }).select('+password +resetPasswordOtp +resetPasswordExpires');
+      const user = await User.findOne({ email: normEmail }).select('+password +resetPasswordOtp +resetPasswordExpires +resetPasswordAttempts');
       if (user) {
-        if (!user.resetPasswordOtp || !user.resetPasswordExpires || user.resetPasswordExpires < now || user.resetPasswordOtp !== otpHash) {
-          return res.status(400).json({ error: 'Invalid or expired verification code.' });
-        }
+        const check = await verifyMongoOtpField({
+          user,
+          otpHash,
+          now,
+          otpField: 'resetPasswordOtp',
+          expiresField: 'resetPasswordExpires',
+          attemptsField: 'resetPasswordAttempts',
+          sentAtField: 'resetPasswordOtpSentAt',
+          consumeOnSuccess: true
+        });
+        if (!check.ok) return res.status(check.status).json({ error: check.error });
 
         user.password = newPassword;
-        user.resetPasswordOtp = undefined;
-        user.resetPasswordExpires = undefined;
-        user.resetPasswordAttempts = 0;
         await user.save();
         updated = true;
 
@@ -770,9 +948,17 @@ exports.resetPassword = async (req, res, next) => {
     if (!updated) {
       const localUser = localStore.findUserByEmail(normEmail);
       if (localUser) {
-        if (!localUser.resetPasswordOtp || !localUser.resetPasswordExpires || new Date(localUser.resetPasswordExpires) < now || localUser.resetPasswordOtp !== otpHash) {
-          return res.status(400).json({ error: 'Invalid or expired verification code.' });
-        }
+        const check = verifyLocalOtpField({
+          localUser,
+          otpHash,
+          now,
+          otpField: 'resetPasswordOtp',
+          expiresField: 'resetPasswordExpires',
+          attemptsField: 'resetPasswordAttempts',
+          clearFn: () => localStore.clearResetPasswordOtp(normEmail),
+          recordFailFn: (max) => localStore.recordFailedResetOtpAttempt(normEmail, max)
+        });
+        if (!check.ok) return res.status(check.status).json({ error: check.error });
 
         const hash = await bcrypt.hash(newPassword, 12);
         localStore.setUserPassword(localUser._id || localUser.id, hash);
@@ -789,6 +975,7 @@ exports.resetPassword = async (req, res, next) => {
       message: 'Password reset successful! You may now sign in with your new password.'
     });
   } catch (err) {
+    if (isDatabaseError(err)) return res.status(503).json({ error: 'Database service is temporarily unavailable.' });
     next(err);
   }
 };

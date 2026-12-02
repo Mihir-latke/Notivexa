@@ -313,5 +313,142 @@ describe('Notivexa Security Suite: Strong Password, MFA, and Forgot Password', (
       expect(loginRes.body.mfaRequired).toBeUndefined();
       expect(loginRes.body.token).toBeDefined();
     });
+
+    it('Enforces single-use OTPs, rejects expired OTPs, and locks out after 5 wrong brute-force attempts', async () => {
+      // Enable MFA again
+      await request(app)
+        .post('/api/auth/mfa/toggle')
+        .set('Authorization', `Bearer ${sessionToken}`)
+        .send({ enabled: true })
+        .expect(200);
+
+      // 1. Trigger MFA login & capture valid OTP
+      const login1 = await request(app)
+        .post('/api/auth/login')
+        .send({ email: testEmail, password: updatedPassword })
+        .expect(200);
+      const validOtp = emailService.getRecentOtp(testEmail).otp;
+
+      // Verify once succeeds
+      const verifyOk = await request(app)
+        .post('/api/auth/verify-mfa')
+        .send({ tempToken: login1.body.tempToken, otp: validOtp });
+      expect(verifyOk.status).toBe(200);
+
+      // Replaying the same MFA OTP a second time MUST fail (single-use)
+      const verifyReplay = await request(app)
+        .post('/api/auth/verify-mfa')
+        .send({ tempToken: login1.body.tempToken, otp: validOtp });
+      expect(verifyReplay.status).toBe(400);
+
+      // 2. Brute-force 5 invalid attempts invalidates the active MFA OTP and locks out with 429
+      const login2 = await request(app)
+        .post('/api/auth/login')
+        .send({ email: testEmail, password: updatedPassword })
+        .expect(200);
+      const otpBeforeLockout = emailService.getRecentOtp(testEmail).otp;
+
+      for (let i = 1; i <= 4; i++) {
+        const badTry = await request(app)
+          .post('/api/auth/verify-mfa')
+          .send({ tempToken: login2.body.tempToken, otp: '999999' === otpBeforeLockout ? '888888' : '999999' });
+        expect(badTry.status).toBe(400);
+      }
+
+      const fifthTry = await request(app)
+        .post('/api/auth/verify-mfa')
+        .send({ tempToken: login2.body.tempToken, otp: '999999' === otpBeforeLockout ? '888888' : '999999' });
+      expect(fifthTry.status).toBe(429);
+      expect(fifthTry.body.error).toMatch(/too many invalid verification attempts/i);
+
+      // Even submitting the real OTP right after lockout fails (OTP was invalidated & attempt locked)
+      const afterLockoutReal = await request(app)
+        .post('/api/auth/verify-mfa')
+        .send({ tempToken: login2.body.tempToken, otp: otpBeforeLockout });
+      expect(afterLockoutReal.status).toBe(429);
+      expect(afterLockoutReal.body.token).toBeUndefined();
+
+      // 3. Password reset single-use & brute-force lockout + resend cooldown
+      const origCooldown = process.env.OTP_RESEND_COOLDOWN_MS;
+      try {
+        await request(app).post('/api/auth/forgot-password').send({ email: testEmail }).expect(200);
+        const resetOtp = emailService.getRecentOtp(testEmail).otp;
+        const wrongResetOtp = resetOtp === '000000' ? '111111' : '000000';
+
+        // Test resend cooldown when enabled
+        process.env.OTP_RESEND_COOLDOWN_MS = '30000';
+        const rapidResend = await request(app).post('/api/auth/forgot-password').send({ email: testEmail });
+        expect(rapidResend.status).toBe(429);
+        process.env.OTP_RESEND_COOLDOWN_MS = '0';
+
+        for (let i = 1; i <= 4; i++) {
+          const badResetTry = await request(app)
+            .post('/api/auth/verify-reset-otp')
+            .send({ email: testEmail, otp: wrongResetOtp });
+          expect(badResetTry.status).toBe(400);
+        }
+        const fifthResetTry = await request(app)
+          .post('/api/auth/verify-reset-otp')
+          .send({ email: testEmail, otp: wrongResetOtp });
+        expect(fifthResetTry.status).toBe(429);
+
+        // Request fresh reset OTP, use it once, confirm second use fails
+        await request(app).post('/api/auth/forgot-password').send({ email: testEmail }).expect(200);
+        const freshResetOtp = emailService.getRecentOtp(testEmail).otp;
+
+        const okReset = await request(app)
+          .post('/api/auth/reset-password')
+          .send({ email: testEmail, otp: freshResetOtp, newPassword: 'AnotherStrongPass77!' });
+        expect(okReset.status).toBe(200);
+
+        const replayReset = await request(app)
+          .post('/api/auth/reset-password')
+          .send({ email: testEmail, otp: freshResetOtp, newPassword: 'AnotherStrongPass88!' });
+        expect(replayReset.status).toBe(400);
+
+        // 4. Expired MFA OTP & expired Reset OTP are strictly rejected
+        const mongoose = require('mongoose');
+        const { User } = require('../models');
+        const localStore = require('../utils/localStore');
+        const pastDate = new Date(Date.now() - 60 * 1000);
+
+        // Expired MFA OTP
+        const loginExp = await request(app)
+          .post('/api/auth/login')
+          .send({ email: testEmail, password: 'AnotherStrongPass77!' })
+          .expect(200);
+        const expMfaOtp = emailService.getRecentOtp(testEmail).otp;
+
+        if (mongoose.connection.readyState === 1) {
+          await User.updateOne({ email: testEmail.toLowerCase() }, { $set: { mfaOtpExpires: pastDate } });
+        }
+        const localU = localStore.findUserByEmail(testEmail);
+        if (localU) localU.mfaOtpExpires = pastDate;
+
+        const mfaExpRes = await request(app)
+          .post('/api/auth/verify-mfa')
+          .send({ tempToken: loginExp.body.tempToken, otp: expMfaOtp });
+        expect(mfaExpRes.status).toBe(400);
+        expect(mfaExpRes.body.error).toMatch(/invalid or expired/i);
+        expect(mfaExpRes.body.token).toBeUndefined();
+
+        // Expired Password Reset OTP
+        await request(app).post('/api/auth/forgot-password').send({ email: testEmail }).expect(200);
+        const expResetOtp = emailService.getRecentOtp(testEmail).otp;
+        if (mongoose.connection.readyState === 1) {
+          await User.updateOne({ email: testEmail.toLowerCase() }, { $set: { resetPasswordExpires: pastDate } });
+        }
+        if (localU) localU.resetPasswordExpires = pastDate;
+
+        const resetExpRes = await request(app)
+          .post('/api/auth/verify-reset-otp')
+          .send({ email: testEmail, otp: expResetOtp });
+        expect(resetExpRes.status).toBe(400);
+        expect(resetExpRes.body.error).toMatch(/invalid or expired/i);
+      } finally {
+        if (origCooldown === undefined) delete process.env.OTP_RESEND_COOLDOWN_MS;
+        else process.env.OTP_RESEND_COOLDOWN_MS = origCooldown;
+      }
+    });
   });
 });
