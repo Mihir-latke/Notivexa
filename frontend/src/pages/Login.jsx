@@ -48,15 +48,16 @@ export default function Login() {
       navigate('/dashboard')
     } catch (err) {
       const s = err?.response?.status
-      let msg = err?.response?.data?.error || 'Cannot connect to server'
+      const serverMsg = err?.response?.data?.error
+      let msg = serverMsg || 'Cannot connect to server'
       if (isTransientConnectionError(err)) {
-        msg = 'Server is starting up or temporarily unavailable. Please wait a few seconds and try again.'
+        msg = serverMsg || 'Server is starting up or temporarily unavailable. Please wait a few seconds and try again.'
       } else if (s === 401) {
-        msg = err?.response?.data?.error || 'Invalid email or password'
+        msg = serverMsg || 'Invalid email or password'
       } else if (s === 400) {
-        msg = err?.response?.data?.error || 'Please fill all fields'
+        msg = serverMsg || 'Please fill all fields'
       } else if (s >= 500) {
-        msg = err?.response?.data?.error || 'Internal server error. Please try again.'
+        msg = serverMsg || 'Internal server error. Please try again.'
       }
       setInlineError(msg)
       if (!err?._toastShown) {

@@ -22,14 +22,20 @@ let warmupPromise = null
 
 export function isTransientConnectionError(err) {
   if (!err || err.code === 'ERR_CANCELED') return false
-  const status = err.response?.status
-  if (status === 502 || status === 503 || status === 504) return true
-  return !err.response && (
-    err.code === 'ERR_NETWORK' ||
-    err.code === 'ECONNABORTED' ||
-    err.code === 'ECONNREFUSED' ||
-    err.message === 'Network Error'
-  )
+  if (!err.response) {
+    return (
+      err.code === 'ERR_NETWORK' ||
+      err.code === 'ECONNABORTED' ||
+      err.code === 'ECONNREFUSED' ||
+      err.message === 'Network Error'
+    )
+  }
+  const status = err.response.status
+  const serverErrorMsg = err.response?.data?.error
+  if (status === 503 && typeof serverErrorMsg === 'string') {
+    return /database.*(?:connecting|unavailable)/i.test(serverErrorMsg)
+  }
+  return status === 502 || status === 503 || status === 504
 }
 
 function isBackendHealthyResponse(res) {
