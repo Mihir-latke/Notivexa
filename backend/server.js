@@ -1,23 +1,34 @@
-const path = require('path');
-require('dotenv').config({ path: path.join(__dirname, '.env') });
-const express = require('express');
-const mongoose = require('mongoose');
-const cors = require('cors');
-const helmet = require('helmet');
-const morgan = require('morgan');
-const rateLimit = require('express-rate-limit');
-const fs = require('fs');
+  const path = require('path');
+  const fs = require('fs');
+  const dotenv = require('dotenv');
 
-const app = express();
-app.set('trust proxy', 1);
+  for (const envPath of [
+    path.join(__dirname, '.env'),
+    path.resolve(process.cwd(), '.env'),
+    '/etc/secrets/.env'
+  ]) {
+    if (fs.existsSync(envPath)) {
+      dotenv.config({ path: envPath });
+    }
+  }
 
-// Ensure upload and local data directories exist
-fs.mkdirSync(path.join(__dirname, 'data'), { recursive: true });
-['pdfs','images','audio','video','generated'].forEach(d => {
-  fs.mkdirSync(path.join(__dirname, 'uploads', d), { recursive: true });
-});
+  const express = require('express');
+  const mongoose = require('mongoose');
+  const cors = require('cors');
+  const helmet = require('helmet');
+  const morgan = require('morgan');
+  const rateLimit = require('express-rate-limit');
 
-// Security & JWT Secret Enforcement
+  const app = express();
+  app.set('trust proxy', 1);
+
+  // Ensure upload and local data directories exist
+  fs.mkdirSync(path.join(__dirname, 'data'), { recursive: true });
+  ['pdfs','images','audio','video','generated'].forEach(d => {
+    fs.mkdirSync(path.join(__dirname, 'uploads', d), { recursive: true });
+  });
+
+  // Security & JWT Secret Enforcement
 const {
   validateJwtSecret,
   getJwtSecret
