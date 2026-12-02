@@ -88,7 +88,15 @@ export default function Login() {
       toast.success('Authenticated successfully! 📖')
       navigate('/dashboard')
     } catch (err) {
-      toast.error(err?.response?.data?.error || 'Invalid or expired verification code.')
+      const status = err?.response?.status
+      const msg = err?.response?.data?.error || 'Invalid or expired verification code.'
+      toast.error(msg)
+      if (status === 401) {
+        setMfaSession(null)
+        setMfaOtp('')
+      } else if (status === 429) {
+        setMfaOtp('')
+      }
     } finally {
       setVerifyingMfa(false)
     }
@@ -109,7 +117,12 @@ export default function Login() {
       }
       toast.success('A new 2FA code has been sent to your email inbox!')
     } catch (err) {
+      const status = err?.response?.status
       toast.error(err?.response?.data?.error || 'Failed to resend code. Please try again.')
+      if (status === 401) {
+        setMfaSession(null)
+        setMfaOtp('')
+      }
     } finally {
       setResendingMfa(false)
     }

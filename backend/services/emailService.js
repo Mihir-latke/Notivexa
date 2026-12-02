@@ -83,11 +83,22 @@ function resolveSmtpHost(explicitHost, explicitService, smtpUser) {
   return '';
 }
 
+const SIMPLE_EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+function isPlaceholderSecret(val) {
+  if (!val || typeof val !== 'string') return false;
+  return /^(your_|replace_with|changeme|re_your|xkeysib-your|SG\.your)/i.test(val.trim());
+}
+
 function getEmailConfig() {
   const providerMode = (process.env.EMAIL_PROVIDER || 'auto').trim().toLowerCase();
-  const brevoApiKey = (process.env.BREVO_API_KEY || '').trim();
-  const resendApiKey = (process.env.RESEND_API_KEY || '').trim();
-  const sendgridApiKey = (process.env.SENDGRID_API_KEY || '').trim();
+  const rawBrevo = (process.env.BREVO_API_KEY || '').trim();
+  const rawResend = (process.env.RESEND_API_KEY || '').trim();
+  const rawSendgrid = (process.env.SENDGRID_API_KEY || '').trim();
+
+  const brevoApiKey = isPlaceholderSecret(rawBrevo) ? '' : rawBrevo;
+  const resendApiKey = isPlaceholderSecret(rawResend) ? '' : rawResend;
+  const sendgridApiKey = isPlaceholderSecret(rawSendgrid) ? '' : rawSendgrid;
 
   const smtpUser = (process.env.SMTP_USER || '').trim();
   const smtpPass = (process.env.SMTP_PASS || '').trim();
@@ -109,6 +120,18 @@ function getEmailConfig() {
     process.env.EMAIL_FROM || process.env.SMTP_FROM,
     smtpUser || process.env.SENDER_EMAIL
   );
+  const hasFromAddress = Boolean(from.email && SIMPLE_EMAIL_REGEX.test(from.email));
+  const hasHttpProviderKey = Boolean(brevoApiKey || resendApiKey || sendgridApiKey);
+  const missingFromForApiProvider = Boolean(hasHttpProviderKey && !hasFromAddress);
+
+  let configIssue = null;
+  if (rawResend && isPlaceholderSecret(rawResend)) {
+    configIssue = 'RESEND_API_KEY is still set to a placeholder value.';
+  } else if (missingFromForApiProvider) {
+    configIssue = 'EMAIL_FROM is missing or invalid. Set EMAIL_FROM (e.g. "Notivexa Security" <no-reply@yourdomain.com>) for HTTPS email delivery.';
+  } else if (localHostBlocked && !hasHttpProviderKey) {
+    configIssue = 'Localhost SMTP host is disallowed in production.';
+  }
 
   return {
     providerMode,
@@ -123,7 +146,10 @@ function getEmailConfig() {
     smtpSecure,
     localHostBlocked,
     smtpConfigured,
-    from
+    from,
+    hasFromAddress,
+    missingFromForApiProvider,
+    configIssue
   };
 }
 
@@ -213,11 +239,23 @@ function getTransporter(cfg = getEmailConfig()) {
   return transporter;
 }
 
+function getEmailStatus(cfg = getEmailConfig()) {
+  const configuredProviders = getProviderChain(cfg);
+  return {
+    configured: configuredProviders.length > 0,
+    provider: configuredProviders[0] || 'unconfigured',
+    configuredProviders,
+    hasResendKey: Boolean(cfg.resendApiKey),
+    hasFromAddress: Boolean(cfg.hasFromAddress),
+    issue: cfg.configIssue || null
+  };
+}
+
 function getProviderChain(cfg = getEmailConfig()) {
   const available = [];
-  if (cfg.brevoApiKey && cfg.from.email) available.push('brevo');
-  if (cfg.resendApiKey && cfg.from.email) available.push('resend');
-  if (cfg.sendgridApiKey && cfg.from.email) available.push('sendgrid');
+  if (cfg.brevoApiKey && cfg.hasFromAddress) available.push('brevo');
+  if (cfg.resendApiKey && cfg.hasFromAddress) available.push('resend');
+  if (cfg.sendgridApiKey && cfg.hasFromAddress) available.push('sendgrid');
   if (cfg.smtpConfigured) available.push('smtp');
 
   if (cfg.providerMode && cfg.providerMode !== 'auto' && available.includes(cfg.providerMode)) {
@@ -241,17 +279,33 @@ function getActiveProvider() {
 }
 
 function classifyEmailError(err, provider) {
-  const code = String(err?.code || err?.response?.data?.code || '').toUpperCase();
+  const code = String(err?.code || err?.response?.data?.code || err?.response?.data?.name || '').toUpperCase();
   const httpStatus = err?.response?.status || err?.responseCode || 0;
-  const rawMsg = String(err?.message || 'Email delivery error');
+  const responseMsg = String(err?.response?.data?.message || err?.response?.data?.error || '');
+  const rawMsg = [err?.message || 'Email delivery error', responseMsg].filter(Boolean).join(' | ');
 
   const isAuth = (
     code === 'EAUTH' ||
     httpStatus === 401 ||
-    httpStatus === 403 ||
     httpStatus === 535 ||
-    /invalid login|username and password not accepted|authentication failed|unauthorized|invalid api key/i.test(rawMsg)
+    (httpStatus === 403 && !/domain|verified|sender|from/i.test(rawMsg)) ||
+    /invalid login|username and password not accepted|authentication failed|unauthorized|invalid api key|api key is invalid/i.test(rawMsg)
   );
+
+  const isSenderError = (
+    !isAuth &&
+    (httpStatus === 403 || httpStatus === 400 || httpStatus === 422) &&
+    /domain is not verified|verify a domain|sender|from address|not verified|testing emails to your own email address/i.test(rawMsg)
+  );
+
+  const isRecipientError = (
+    !isAuth &&
+    !isSenderError &&
+    (httpStatus === 400 || httpStatus === 422) &&
+    /recipient|invalid.*email|to address|`to` field/i.test(rawMsg)
+  );
+
+  const isRateLimited = httpStatus === 429 || code === 'RATE_LIMIT_EXCEEDED';
 
   const isTimeout = (
     code === 'ETIMEDOUT' ||
@@ -270,11 +324,17 @@ function classifyEmailError(err, provider) {
     code === 'ENETUNREACH'
   );
 
-  const isTransient = !isAuth && (isNetwork || httpStatus === 429 || httpStatus >= 500);
+  const isTransient = !isAuth && !isSenderError && !isRecipientError && (isNetwork || isRateLimited || httpStatus >= 500);
 
   let safeMessage = 'Email delivery service is temporarily unavailable. Please try again shortly.';
   if (isAuth) {
     safeMessage = 'Email delivery service authentication failed. Please contact the administrator.';
+  } else if (isSenderError) {
+    safeMessage = 'Email sender address or domain is not verified with the mail provider. Check EMAIL_FROM configuration.';
+  } else if (isRecipientError) {
+    safeMessage = 'Recipient email address is invalid or rejected by the mail provider.';
+  } else if (isRateLimited) {
+    safeMessage = 'Email delivery rate limit reached temporarily. Please wait a moment and try again.';
   } else if (isTimeout || isNetwork) {
     safeMessage = 'Email delivery timed out while reaching the mail server. Please try again later.';
   }
@@ -284,6 +344,9 @@ function classifyEmailError(err, provider) {
     code: code || (httpStatus ? `HTTP_${httpStatus}` : 'EMAIL_ERROR'),
     httpStatus,
     isAuth,
+    isSenderError,
+    isRecipientError,
+    isRateLimited,
     isTimeout,
     isNetwork,
     isTransient,
@@ -303,9 +366,8 @@ async function verifyEmailTransport({ force = false } = {}) {
     return {
       ok: false,
       provider: 'none',
-      error: cfg.localHostBlocked
-        ? 'Localhost SMTP host is disallowed in production.'
-        : 'No email provider configured (set BREVO_API_KEY, RESEND_API_KEY, SENDGRID_API_KEY, or SMTP credentials).'
+      error: cfg.configIssue ||
+        'No email provider configured (set RESEND_API_KEY + EMAIL_FROM, BREVO_API_KEY, SENDGRID_API_KEY, or SMTP credentials).'
     };
   }
 
@@ -389,7 +451,8 @@ async function sendViaResend({ cfg, to, subject, text, html }) {
     {
       headers: {
         Authorization: `Bearer ${cfg.resendApiKey}`,
-        'Content-Type': 'application/json'
+        'Content-Type': 'application/json',
+        'User-Agent': 'Notivexa/2.0'
       },
       timeout: 12000
     }
@@ -484,8 +547,12 @@ async function sendEmail({
   forceLive = false
 }) {
   const normEmail = (to || '').toLowerCase().trim();
-  if (!normEmail || !normEmail.includes('@')) {
-    return { success: false, error: 'A valid recipient email address is required.' };
+  if (!normEmail || !SIMPLE_EMAIL_REGEX.test(normEmail)) {
+    return {
+      success: false,
+      code: 'INVALID_RECIPIENT',
+      error: 'A valid recipient email address is required.'
+    };
   }
 
   if (otp) {
@@ -514,11 +581,14 @@ async function sendEmail({
     const providers = getProviderChain(cfg);
 
     if (providers.length === 0) {
-      console.error(`[Email Error] Cannot send ${type} email to ${maskEmail(normEmail)}: no email provider configured.`);
+      const code = cfg.missingFromForApiProvider ? 'EMAIL_FROM_MISSING' : 'EMAIL_NOT_CONFIGURED';
+      const errMessage = cfg.configIssue ||
+        'Email delivery service is not configured. Please set RESEND_API_KEY and EMAIL_FROM (or BREVO_API_KEY, SENDGRID_API_KEY, or SMTP credentials).';
+      console.error(`[Email Error] Cannot send ${type} email to ${maskEmail(normEmail)}: ${code} (${errMessage})`);
       return {
         success: false,
-        code: 'EMAIL_NOT_CONFIGURED',
-        error: 'Email delivery service is not configured. Please set BREVO_API_KEY, RESEND_API_KEY, SENDGRID_API_KEY, or valid SMTP environment variables.'
+        code,
+        error: errMessage
       };
     }
 
@@ -681,6 +751,7 @@ module.exports = {
   verifyEmailTransport,
   resetTransporter,
   getEmailConfig,
+  getEmailStatus,
   getProviderChain,
   getActiveProvider,
   isSmtpConfigured,

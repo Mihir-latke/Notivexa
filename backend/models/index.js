@@ -13,9 +13,12 @@ const userSchema = new mongoose.Schema({
   mfaEnabled:  { type: Boolean, default: false },
   mfaOtp:      { type: String, select: false },
   mfaOtpExpires: { type: Date, select: false },
+  mfaOtpAttempts: { type: Number, default: 0, select: false },
+  mfaOtpSentAt: { type: Date, select: false },
   resetPasswordOtp: { type: String, select: false },
   resetPasswordExpires: { type: Date, select: false },
   resetPasswordAttempts: { type: Number, default: 0, select: false },
+  resetPasswordOtpSentAt: { type: Date, select: false },
   studyStats:  {
     documentsUploaded: { type: Number, default: 0 },
     notesGenerated:    { type: Number, default: 0 },

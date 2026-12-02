@@ -228,8 +228,12 @@ exports.updateUser = (id, updates) => {
   delete sanitized.passwordHash;
   delete sanitized.resetPasswordOtp;
   delete sanitized.resetPasswordExpires;
+  delete sanitized.resetPasswordAttempts;
+  delete sanitized.resetPasswordOtpSentAt;
   delete sanitized.mfaOtp;
   delete sanitized.mfaOtpExpires;
+  delete sanitized.mfaOtpAttempts;
+  delete sanitized.mfaOtpSentAt;
   return sanitized;
 };
 
@@ -240,6 +244,7 @@ exports.setUserPassword = (id, newPasswordHash) => {
   delete user.resetPasswordOtp;
   delete user.resetPasswordExpires;
   delete user.resetPasswordAttempts;
+  delete user.resetPasswordOtpSentAt;
   writeJson(USERS_FILE, memoryUsers);
   return true;
 };
@@ -250,6 +255,7 @@ exports.setResetPasswordOtp = (email, otpHash, expiresAt) => {
   user.resetPasswordOtp = otpHash;
   user.resetPasswordExpires = expiresAt;
   user.resetPasswordAttempts = 0;
+  user.resetPasswordOtpSentAt = new Date().toISOString();
   writeJson(USERS_FILE, memoryUsers);
   return true;
 };
@@ -259,8 +265,38 @@ exports.setMfaOtp = (id, otpHash, expiresAt) => {
   if (!user) return false;
   user.mfaOtp = otpHash;
   user.mfaOtpExpires = expiresAt;
+  user.mfaOtpAttempts = 0;
+  user.mfaOtpSentAt = new Date().toISOString();
   writeJson(USERS_FILE, memoryUsers);
   return true;
+};
+
+exports.recordFailedMfaAttempt = (id, maxAttempts = 5) => {
+  const user = exports.findUserById(id);
+  if (!user) return { attempts: 0, locked: false };
+  user.mfaOtpAttempts = (user.mfaOtpAttempts || 0) + 1;
+  const locked = user.mfaOtpAttempts >= maxAttempts;
+  if (locked) {
+    delete user.mfaOtp;
+    delete user.mfaOtpExpires;
+    delete user.mfaOtpSentAt;
+  }
+  writeJson(USERS_FILE, memoryUsers);
+  return { attempts: user.mfaOtpAttempts, locked };
+};
+
+exports.recordFailedResetOtpAttempt = (email, maxAttempts = 5) => {
+  const user = exports.findUserByEmail(email);
+  if (!user) return { attempts: 0, locked: false };
+  user.resetPasswordAttempts = (user.resetPasswordAttempts || 0) + 1;
+  const locked = user.resetPasswordAttempts >= maxAttempts;
+  if (locked) {
+    delete user.resetPasswordOtp;
+    delete user.resetPasswordExpires;
+    delete user.resetPasswordOtpSentAt;
+  }
+  writeJson(USERS_FILE, memoryUsers);
+  return { attempts: user.resetPasswordAttempts, locked };
 };
 
 exports.clearResetPasswordOtp = (email) => {
@@ -269,6 +305,7 @@ exports.clearResetPasswordOtp = (email) => {
   delete user.resetPasswordOtp;
   delete user.resetPasswordExpires;
   delete user.resetPasswordAttempts;
+  delete user.resetPasswordOtpSentAt;
   writeJson(USERS_FILE, memoryUsers);
   return true;
 };
@@ -278,6 +315,8 @@ exports.clearMfaOtp = (id) => {
   if (!user) return false;
   delete user.mfaOtp;
   delete user.mfaOtpExpires;
+  delete user.mfaOtpAttempts;
+  delete user.mfaOtpSentAt;
   writeJson(USERS_FILE, memoryUsers);
   return true;
 };
@@ -288,6 +327,8 @@ exports.toggleMfa = (id, enabled) => {
   user.mfaEnabled = Boolean(enabled);
   delete user.mfaOtp;
   delete user.mfaOtpExpires;
+  delete user.mfaOtpAttempts;
+  delete user.mfaOtpSentAt;
   writeJson(USERS_FILE, memoryUsers);
   const sanitized = { ...user };
   delete sanitized.passwordHash;

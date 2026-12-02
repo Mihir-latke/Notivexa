@@ -17,26 +17,23 @@ fs.mkdirSync(path.join(__dirname, 'data'), { recursive: true });
   fs.mkdirSync(path.join(__dirname, 'uploads', d), { recursive: true });
 });
 
-// Resolve and enforce cryptographically secure JWT Secret
-const crypto = require('crypto');
-const rawJwtSecret = (process.env.JWT_SECRET || '').trim();
-const hasPersistentJwtSecret = Boolean(
-  rawJwtSecret &&
-  rawJwtSecret !== 'notivexa_secret' &&
-  rawJwtSecret.length >= 16
-);
+// Security & JWT Secret Enforcement
+const {
+  validateJwtSecret,
+  getJwtSecret
+} = require('./middleware/auth');
+
+const jwtValidation = validateJwtSecret(process.env.JWT_SECRET, process.env.NODE_ENV);
+const hasPersistentJwtSecret = jwtValidation.valid;
+
 if (!hasPersistentJwtSecret) {
   if (process.env.NODE_ENV === 'production') {
-    const runtimeSecret = crypto.randomBytes(32).toString('hex');
-    process.env.JWT_SECRET = runtimeSecret;
-    console.warn('⚠️  SECURITY NOTICE: JWT_SECRET was not found or invalid in environment.');
-    console.warn('🔑 Provisioned a secure 64-char cryptographic secret for this runtime session.');
-    console.warn('👉 Set JWT_SECRET (>= 32 chars) in Render Dashboard -> Environment to persist sessions across restarts.');
+    console.error(`❌ [JWT Fatal Config] ${jwtValidation.reason}`);
+    console.error('👉 Set a persistent JWT_SECRET (>= 32 chars; 64-char hex recommended) in Render Dashboard -> Environment.');
   } else {
-    process.env.JWT_SECRET = 'notivexa_dev_jwt_secret_key_minimum_32_characters_for_local_testing';
+    // Non-production fallback keeps local dev/test zero-config
+    process.env.JWT_SECRET = getJwtSecret();
   }
-} else if (process.env.NODE_ENV === 'production' && rawJwtSecret.length < 32) {
-  console.warn('⚠️  SECURITY NOTICE: Configured JWT_SECRET is shorter than recommended 32 characters.');
 }
 
 // Validate production MONGODB_URI without hardcoding credentials or falling back to localhost
@@ -53,6 +50,11 @@ if (process.env.NODE_ENV === 'production') {
 // Security headers
 app.use(helmet({ crossOriginResourcePolicy: { policy: 'cross-origin' } }));
 
+const envAllowedOrigins = (process.env.ALLOWED_ORIGINS || '')
+  .split(',')
+  .map(s => s.trim())
+  .filter(Boolean);
+
 const allowedOrigins = [
   'http://localhost:3000',
   'http://localhost:5173',
@@ -61,18 +63,22 @@ const allowedOrigins = [
   'https://www.notivexa.com',
   'https://notivexa.onrender.com',
   process.env.RENDER_EXTERNAL_URL,
-  process.env.FRONTEND_URL
-].filter(Boolean);
+  process.env.FRONTEND_URL,
+  ...envAllowedOrigins
+]
+  .filter(Boolean)
+  .map(o => String(o).trim().replace(/\/+$/, ''));
 
 app.use(cors({
   origin: (origin, callback) => {
     if (!origin) return callback(null, true);
-    if (allowedOrigins.includes(origin)) return callback(null, true);
-    if (/^https:\/\/notivexa(-[a-z0-9-]+)?\.onrender\.com$/i.test(origin)) {
+    const normalizedOrigin = String(origin).trim().replace(/\/+$/, '');
+    if (allowedOrigins.includes(normalizedOrigin)) return callback(null, true);
+    if (/^https:\/\/notivexa(-[a-z0-9-]+)?\.onrender\.com$/i.test(normalizedOrigin)) {
       return callback(null, true);
     }
     // In local development or test mode, allow localhost/127.0.0.1
-    if (process.env.NODE_ENV !== 'production' && /localhost|127\.0\.0\.1/.test(origin)) {
+    if (process.env.NODE_ENV !== 'production' && /localhost|127\.0\.0\.1/.test(normalizedOrigin)) {
       return callback(null, true);
     }
     return callback(new Error('CORS blocked: Origin not authorized.'));
@@ -99,7 +105,6 @@ function getAuthTokenFromReq(req) {
   return null;
 }
 
-const { getJwtSecret } = require('./middleware/auth');
 const jwt = require('jsonwebtoken');
 
 function authenticateMediaRequest(req, res, next) {
@@ -455,25 +460,30 @@ app.get('/api/setup', (req, res) => {
   if (!status.googleTTS && !status.elevenLabs) {
     instructions.tts = 'Using high-speed Edge TTS for audio narration.';
   }
-  if (!status.email) {
-    instructions.email = 'Configure BREVO_API_KEY, RESEND_API_KEY, or SENDGRID_API_KEY (recommended for Render) or SMTP credentials.';
+  const emailStatus = emailService.getEmailStatus();
+  if (!emailStatus.configured) {
+    instructions.email = emailStatus.issue ||
+      'Configure RESEND_API_KEY + EMAIL_FROM (recommended for Render) or BREVO_API_KEY / SENDGRID_API_KEY / SMTP credentials.';
   }
-  
+
   res.json({ 
     status,
     hasAI: Boolean(status.gemini || status.groq || status.claude),
     hasTTS: Boolean(status.googleTTS || status.elevenLabs),
     edgeTTS: true,
     email: {
-      configured: emailService.isEmailConfigured(),
-      provider: emailService.getActiveProvider()
+      configured: emailStatus.configured,
+      provider: emailStatus.provider,
+      hasResendKey: emailStatus.hasResendKey,
+      hasFromAddress: emailStatus.hasFromAddress,
+      issue: emailStatus.issue
     },
     database: {
       configured: isDatabaseConfigured(),
       connected: mongoose.connection.readyState === 1,
       setupRequired: !isDatabaseConfigured() && process.env.NODE_ENV !== 'production'
     },
-    jwtConfigured: hasPersistentJwtSecret,
+    jwtConfigured: validateJwtSecret(process.env.JWT_SECRET, process.env.NODE_ENV).valid,
     instructions,
     freeAPIs: [
       { name: 'Google Gemini (FREE)', url: 'https://aistudio.google.com', envKey: 'GEMINI_API_KEY', description: 'Free Gemini 3.8 Flash AI' },
@@ -484,28 +494,62 @@ app.get('/api/setup', (req, res) => {
   });
 });
 
+let pkgVersion = '2.0.0';
+try {
+  pkgVersion = require('../package.json').version || '2.0.0';
+} catch {}
+
 app.get('/api/health', (req, res) => {
   const isProd = process.env.NODE_ENV === 'production';
   const dbConnected = mongoose.connection.readyState === 1;
   const dbConnecting = mongoose.connection.readyState === 2;
+  const dbState = ['disconnected', 'connected', 'connecting', 'disconnecting'][mongoose.connection.readyState] || 'unknown';
   const status = dbConnected
     ? 'ok'
     : (isProd ? (dbConnecting ? 'starting' : 'unhealthy') : 'degraded');
   // Return 503 only when explicitly requested (?strict=true) so Render proxy does not kill booting/reconnecting containers with 502
   const strict = req.query.strict === 'true';
   const httpStatus = (strict && isProd && !dbConnected) ? 503 : 200;
+  const emailStatus = emailService.getEmailStatus();
+  const jwtStatus = validateJwtSecret(process.env.JWT_SECRET, process.env.NODE_ENV);
 
   res.status(httpStatus).json({
+    ok: status === 'ok',
     status,
     app: 'Notivexa v2.0',
+    version: pkgVersion,
+    nodeVersion: process.version,
     environment: process.env.NODE_ENV || 'development',
     dbConnected,
-    dbState: ['disconnected', 'connected', 'connecting', 'disconnecting'][mongoose.connection.readyState] || 'unknown',
+    dbState,
     storageMode: dbConnected ? 'mongodb_atlas' : (isProd ? 'offline_error' : 'autonomous_local_storage'),
+    database: {
+      configured: isDatabaseConfigured(),
+      connected: dbConnected,
+      state: dbState
+    },
+    email: {
+      configured: emailStatus.configured,
+      provider: emailStatus.provider,
+      issue: emailStatus.issue
+    },
+    auth: {
+      jwtConfigured: jwtStatus.valid
+    },
     uptimeSeconds: Math.floor(process.uptime()),
     timestamp: new Date().toISOString()
   });
 });
+
+function isMalformedOrProbePath(reqPath) {
+  if (!reqPath || typeof reqPath !== 'string') return false;
+  return (
+    /^\/(https?:|ftp:|mailto:|javascript:|data:)/i.test(reqPath) ||
+    reqPath.includes('://') ||
+    /^\/\.(env|git|htaccess|htpasswd)/i.test(reqPath) ||
+    /\.(php|asp|aspx|jsp|sql|bak)$/i.test(reqPath)
+  );
+}
 
 // Serve frontend dist in production or when built
 const distPath = path.join(__dirname, '../frontend/dist');
@@ -513,6 +557,9 @@ if (fs.existsSync(distPath)) {
   app.use(express.static(distPath));
   app.get('*', (req, res, next) => {
     if (req.path.startsWith('/api') || req.path.startsWith('/uploads')) return next();
+    if (isMalformedOrProbePath(req.path)) {
+      return res.status(404).json({ error: `Route not found: ${req.originalUrl}` });
+    }
     res.sendFile(path.join(distPath, 'index.html'));
   });
 }
@@ -599,6 +646,12 @@ if (effectiveMongoUri) {
 
 let server = null;
 async function startServer() {
+  if (process.env.NODE_ENV === 'production') {
+    const prodJwt = validateJwtSecret(process.env.JWT_SECRET, 'production');
+    if (!prodJwt.valid) {
+      throw new Error(`JWT_SECRET invalid in production: ${prodJwt.reason}`);
+    }
+  }
   if (effectiveMongoUri) {
     // Wait for initial MongoDB Atlas handshake before opening HTTP traffic (bounded so Render port scan never times out)
     await Promise.race([
@@ -606,7 +659,15 @@ async function startServer() {
       new Promise(resolve => setTimeout(resolve, 12000))
     ]);
   }
-  server = app.listen(PORT, '0.0.0.0', () => console.log(`🚀 Notivexa running on http://localhost:${PORT}`));
+  server = app.listen(PORT, '0.0.0.0', () => {
+    console.log(`🚀 Notivexa running on http://localhost:${PORT}`);
+    const emailInit = emailService.getEmailStatus();
+    if (emailInit.configured) {
+      console.info(`📧 Email service initialized (provider=${emailInit.provider}, chain=${emailInit.configuredProviders.join(',')})`);
+    } else {
+      console.warn(`⚠️  Email service unconfigured: ${emailInit.issue || 'Set RESEND_API_KEY and EMAIL_FROM in Render Environment.'}`);
+    }
+  });
   // Keep sockets open longer than Render / Cloudflare reverse proxies (prevents net::ERR_CONNECTION_CLOSED)
   server.keepAliveTimeout = 120 * 1000;
   server.headersTimeout = 125 * 1000;

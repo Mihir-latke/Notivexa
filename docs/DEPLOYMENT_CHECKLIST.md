@@ -1,8 +1,8 @@
 # Notivexa — Production Deployment & Configuration Checklist
 
-**Target Platform:** Render.com (Web Service)  
+**Target Platform:** Render.com (Web Service, Node.js `24.x` LTS via `.nvmrc`)  
 **Database:** MongoDB Atlas (M0 Free Tier or Dedicated Cluster)  
-**Branch:** `fix/security-and-testing`  
+**Branch:** `fix/notivexa-render-auth`  
 
 ---
 
@@ -16,9 +16,12 @@ Before initiating deployment on Render, verify that all mandatory environment va
 |---|---|---|---|
 | `NODE_ENV` | **YES** | `production` | Enables production optimizations, strict CORS, and security guards. |
 | `PORT` | **YES** | `10000` | Port assigned by Render or container runner. |
-| `JWT_SECRET` | **YES** | *High-entropy string (min 32 chars)* | Cryptographic secret used for signing and verifying user JWT tokens. Render can auto-generate this. |
+| `JWT_SECRET` | **YES** | *Persistent secret (min 32 chars; 64-char hex recommended)* | Persistent cryptographic secret used for signing and verifying JWT & MFA tokens (`openssl rand -hex 32`). Server refuses production startup if missing or `< 32` chars. |
 | `MONGODB_URI` | **YES** | `mongodb+srv://<user>:<password>@cluster0.xxx.mongodb.net/notivexa?retryWrites=true&w=majority` | Primary production database connection string. |
-| `ALLOWED_ORIGINS` | **YES** | `https://notivexa.onrender.com` | Comma-separated list of permitted frontend origins for CORS. |
+| `RESEND_API_KEY` | **YES (for MFA / Reset Email)** | `re_...` | Resend HTTPS API key (port 443; avoids Render blocked SMTP ports). |
+| `EMAIL_FROM` | **YES (with Resend)** | `"Notivexa Security" <no-reply@yourdomain.com>` | Verified sender email/domain in Resend (`onboarding@resend.dev` for sandbox self-tests). |
+| `FRONTEND_URL` | **YES** | `https://notivexa.onrender.com` | Primary frontend URL for CORS & origin checks. |
+| `ALLOWED_ORIGINS` | OPTIONAL | `https://notivexa.onrender.com` | Comma-separated list of extra permitted frontend origins for CORS. |
 | `ALLOW_DEMO_MODE` | OPTIONAL | `false` | When `false`, demo login bypasses are completely disabled. Set to `true` only for staging demo environments. |
 | `MAX_PAGES` | OPTIONAL | `100` | Maximum page limit for document extraction to protect server memory. |
 | `MAX_FILE_SIZE_MB`| OPTIONAL | `50` | Maximum allowed file upload size. |

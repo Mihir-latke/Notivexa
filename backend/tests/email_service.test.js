@@ -19,6 +19,8 @@ const ENV_KEYS = [
   'EMAIL_PROVIDER',
   'EMAIL_STRICT_PROVIDER',
   'EMAIL_FROM',
+  'SMTP_FROM',
+  'SENDER_EMAIL',
   'BREVO_API_KEY',
   'RESEND_API_KEY',
   'SENDGRID_API_KEY',
@@ -46,7 +48,7 @@ function restoreEnv(snap) {
   emailService.clearDedupeCache();
 }
 
-describe('Notivexa Email Infrastructure & SMTP Timeout Fix Suite (10 Scenarios)', () => {
+describe('Notivexa Email Infrastructure & SMTP Timeout Fix Suite (12 Scenarios)', () => {
   let savedEnv;
 
   beforeEach(() => {
@@ -61,6 +63,8 @@ describe('Notivexa Email Infrastructure & SMTP Timeout Fix Suite (10 Scenarios)'
     delete process.env.SMTP_PASS;
     delete process.env.SMTP_SERVICE;
     delete process.env.EMAIL_FROM;
+    delete process.env.SMTP_FROM;
+    delete process.env.SENDER_EMAIL;
     delete process.env.EMAIL_STRICT_PROVIDER;
     process.env.EMAIL_PROVIDER = 'auto';
     emailService.resetTransporter();
@@ -337,5 +341,83 @@ describe('Notivexa Email Infrastructure & SMTP Timeout Fix Suite (10 Scenarios)'
     expect(sendRes.success).toBe(true);
     expect(sendRes.provider).toBe('brevo');
     expect(postSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it('11. Resend works cleanly without SMTP and surfaces explicit EMAIL_FROM diagnostic when sender is missing', async () => {
+    process.env.RESEND_API_KEY = 're_secret_resend_token_abc';
+    delete process.env.EMAIL_FROM;
+    delete process.env.SMTP_HOST;
+    delete process.env.SMTP_USER;
+    delete process.env.SMTP_PASS;
+
+    const missingStatus = emailService.getEmailStatus();
+    expect(missingStatus.configured).toBe(false);
+    expect(missingStatus.hasResendKey).toBe(true);
+    expect(missingStatus.hasFromAddress).toBe(false);
+    expect(missingStatus.issue).toMatch(/EMAIL_FROM/i);
+
+    const missingSend = await emailService.sendMfaOtp('student@college.edu', 'Aria', '112233', { forceLive: true });
+    expect(missingSend.success).toBe(false);
+    expect(missingSend.code).toBe('EMAIL_FROM_MISSING');
+    expect(missingSend.error).toMatch(/EMAIL_FROM/i);
+    expect(missingSend.error).not.toContain('re_secret_resend_token_abc');
+
+    // Now configure valid EMAIL_FROM with NO SMTP variables at all
+    process.env.EMAIL_FROM = '"Notivexa Security" <no-reply@verified.example.edu>';
+    const okStatus = emailService.getEmailStatus();
+    expect(okStatus.configured).toBe(true);
+    expect(okStatus.provider).toBe('resend');
+
+    const verifyRes = await emailService.verifyEmailTransport({ force: true });
+    expect(verifyRes.ok).toBe(true);
+    expect(verifyRes.provider).toBe('resend');
+  });
+
+  it('12. Resend failure modes (401 bad key, 403 unverified domain, 422 invalid recipient, 429 rate limit) fail safely without leaking key', async () => {
+    process.env.RESEND_API_KEY = 're_live_super_secret_key_999';
+    process.env.EMAIL_FROM = '"Notivexa Security" <no-reply@unverified.example.com>';
+    process.env.EMAIL_STRICT_PROVIDER = 'true';
+
+    // 12a. Invalid Resend API key (401) fails fast with 1 attempt and zero key leakage
+    const badKeyErr = new Error('Request failed with status code 401');
+    badKeyErr.response = { status: 401, data: { name: 'validation_error', message: 'API key is invalid' } };
+    const postSpy = jest.spyOn(axios, 'post').mockRejectedValueOnce(badKeyErr);
+
+    const rAuth = await emailService.sendMfaOtp('a@college.edu', 'A', '100001', { forceLive: true });
+    expect(rAuth.success).toBe(false);
+    expect(rAuth.error).toMatch(/authentication failed/i);
+    expect(rAuth.error).not.toContain('re_live_super_secret_key_999');
+    expect(postSpy).toHaveBeenCalledTimes(1);
+
+    // 12b. Unverified sender domain (403) fails fast with actionable sender domain message
+    const domainErr = new Error('Request failed with status code 403');
+    domainErr.response = { status: 403, data: { name: 'validation_error', message: 'The domain is not verified on Resend.' } };
+    postSpy.mockRejectedValueOnce(domainErr);
+
+    const rDomain = await emailService.sendMfaOtp('b@college.edu', 'B', '100002', { forceLive: true });
+    expect(rDomain.success).toBe(false);
+    expect(rDomain.error).toMatch(/sender address or domain is not verified/i);
+    expect(rDomain.error).not.toContain('re_live_super_secret_key_999');
+
+    // 12c. Rate limit (429) retries once and reports clear rate-limit error
+    const rateErr = new Error('Request failed with status code 429');
+    rateErr.response = { status: 429, data: { name: 'rate_limit_exceeded', message: 'Too many requests' } };
+    postSpy.mockRejectedValueOnce(rateErr).mockRejectedValueOnce(rateErr);
+
+    const rRate = await emailService.sendMfaOtp('c@college.edu', 'C', '100003', { forceLive: true });
+    expect(rRate.success).toBe(false);
+    expect(rRate.error).toMatch(/rate limit/i);
+
+    // 12d. Invalid recipient caught locally before API request
+    const callsBefore = postSpy.mock.calls.length;
+    const rBadTo = await emailService.sendEmail({
+      to: 'not-an-email',
+      subject: 'Subj',
+      text: 'Body',
+      forceLive: true
+    });
+    expect(rBadTo.success).toBe(false);
+    expect(rBadTo.code).toBe('INVALID_RECIPIENT');
+    expect(postSpy).toHaveBeenCalledTimes(callsBefore);
   });
 });

@@ -1,7 +1,17 @@
 import axios from 'axios'
 import toast from 'react-hot-toast'
 
-const API_BASE_URL = (import.meta.env?.VITE_API_URL || '/api').replace(/\/+$/, '')
+function resolveApiBaseUrl(rawUrl) {
+  const cleaned = String(rawUrl || '/api').trim().replace(/\/+$/, '')
+  if (!cleaned) return '/api'
+  // Guard against misconfigured protocol-missing slashes (e.g. https:notivexa.onrender.com/api)
+  if (/^https?:[^/]/i.test(cleaned)) {
+    return cleaned.replace(/^(https?:)/i, '$1//')
+  }
+  return cleaned
+}
+
+const API_BASE_URL = resolveApiBaseUrl(import.meta.env?.VITE_API_URL)
 
 // ─── Render Cold-Start Manager ───────────────────────────────────────────────
 // Render free-tier servers spin down after 15 min inactivity and take ~30–60s
@@ -155,10 +165,10 @@ api.interceptors.response.use(
     const status = err.response?.status
     const isTransient = isTransientConnectionError(err)
 
-    // ── 401 → redirect to login (unless already on login/register page)
+    // ── 401 → redirect to login (unless already on auth pages)
     if (status === 401) {
       const p = typeof window !== 'undefined' ? window.location.pathname : ''
-      if (p !== '/login' && p !== '/register') {
+      if (p !== '/login' && p !== '/register' && p !== '/forgot-password') {
         localStorage.removeItem('ntv_token')
         localStorage.removeItem('ntv_user')
         window.location.href = '/login'
@@ -212,21 +222,26 @@ api.interceptors.response.use(
 // ─── Authenticated Media URL Utility ─────────────────────────────────────────
 export const getAuthedMediaUrl = (url) => {
   if (!url || typeof url !== 'string') return ''
-  if (url.startsWith('data:') || url.startsWith('blob:')) return url
+  let normalized = url.trim()
+  if (!normalized) return ''
+  if (normalized.startsWith('data:') || normalized.startsWith('blob:')) return normalized
+  if (/^https?:[^/]/i.test(normalized)) {
+    normalized = normalized.replace(/^(https?:)/i, '$1//')
+  }
 
   const token = typeof localStorage !== 'undefined' ? localStorage.getItem('ntv_token') : null
-  if (!token) return url
+  if (!token) return normalized
 
   try {
-    if (url.startsWith('http://') || url.startsWith('https://')) {
-      const parsed = new URL(url)
+    if (normalized.startsWith('http://') || normalized.startsWith('https://')) {
+      const parsed = new URL(normalized)
       if (typeof window !== 'undefined' && parsed.origin !== window.location.origin) {
-        return url
+        return normalized
       }
     }
   } catch {}
 
-  const cleanUrl = url.replace(/([?&])token=[^&]+(&|$)/, '$1').replace(/[?&]$/, '')
+  const cleanUrl = normalized.replace(/([?&])token=[^&]+(&|$)/, '$1').replace(/[?&]$/, '')
   const separator = cleanUrl.includes('?') ? '&' : '?'
   return `${cleanUrl}${separator}token=${encodeURIComponent(token)}`
 }
