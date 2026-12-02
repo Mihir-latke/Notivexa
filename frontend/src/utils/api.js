@@ -1,6 +1,8 @@
 import axios from 'axios'
 import toast from 'react-hot-toast'
 
+const API_BASE_URL = (import.meta.env?.VITE_API_URL || '/api').replace(/\/+$/, '')
+
 // ─── Render Cold-Start Manager ───────────────────────────────────────────────
 // Render free-tier servers spin down after 15 min inactivity and take ~30–60s
 // to wake. This module pings /api/health in the background, shows a friendly
@@ -51,7 +53,7 @@ export async function waitForBackendReady(maxWaitMs = 45000) {
   const deadline = Date.now() + maxWaitMs
   while (Date.now() < deadline) {
     try {
-      const res = await axios.get('/api/health', { timeout: 6000 })
+      const res = await axios.get(`${API_BASE_URL}/health`, { timeout: 6000 })
       if (isBackendHealthyResponse(res)) {
         markServerReady()
         return true
@@ -81,7 +83,7 @@ export function startServerWarmup() {
     pingInterval = setInterval(async () => {
       elapsed += 5
       try {
-        const res = await axios.get('/api/health', { timeout: 8000 })
+        const res = await axios.get(`${API_BASE_URL}/health`, { timeout: 8000 })
         if (isBackendHealthyResponse(res)) {
           markServerReady()
           resolve(true)
@@ -116,7 +118,7 @@ export function startServerWarmup() {
 // Probe once on module load — if server responds instantly it's already warm
 ;(async () => {
   try {
-    const res = await axios.get('/api/health', { timeout: 5000 })
+    const res = await axios.get(`${API_BASE_URL}/health`, { timeout: 5000 })
     if (isBackendHealthyResponse(res)) {
       serverReady = true
     }
@@ -126,11 +128,15 @@ export function startServerWarmup() {
 })()
 
 // ─── Axios Instance ───────────────────────────────────────────────────────────
-const api = axios.create({ baseURL: '/api', timeout: 180000 })
+const api = axios.create({ baseURL: API_BASE_URL, timeout: 180000 })
 
 api.interceptors.request.use(cfg => {
   const t = localStorage.getItem('ntv_token')
   if (t) cfg.headers.Authorization = `Bearer ${t}`
+  cfg.headers.Accept = 'application/json'
+  if (!(cfg.data instanceof FormData) && !cfg.headers['Content-Type']) {
+    cfg.headers['Content-Type'] = 'application/json'
+  }
   return cfg
 })
 
@@ -186,10 +192,11 @@ api.interceptors.response.use(
       return Promise.reject(err)
     }
 
-    // ── Generic 5xx errors (after server is known-ready)
+    // ── Generic 5xx errors (never hide 500s; let caller show inline state without duplicate toasts)
     if (status >= 500) {
       const msg = err.response?.data?.error || 'Server error. Please try again.'
       toast.error(msg)
+      err._toastShown = true
     }
 
     return Promise.reject(err)

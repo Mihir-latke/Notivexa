@@ -3,6 +3,16 @@ const { User, Document, Flashcard, Plan } = require('../models');
 const localStore = require('./localStore');
 const { seedUsers } = require('./seed');
 
+function maskMongoUri(uri) {
+  if (!uri || typeof uri !== 'string') return '';
+  return uri.replace(/(mongodb(?:\+srv)?:\/\/)([^:/@]+):([^@]+)@/i, '$1***:***@');
+}
+
+function isLocalMongoUri(uri) {
+  if (!uri || typeof uri !== 'string') return false;
+  return /^mongodb(?:\+srv)?:\/\/(?:[^@]+@)?(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\])(?::\d+)?(?:\/|\?|$)/i.test(uri.trim());
+}
+
 function isDatabaseConfigured() {
   const uri = process.env.MONGODB_URI;
   if (!uri || typeof uri !== 'string') return false;
@@ -16,6 +26,9 @@ function isDatabaseConfigured() {
     trimmed.includes('cluster0.xxxxx.mongodb.net') ||
     trimmed.includes('cluster0.xxx.mongodb.net')
   ) {
+    return false;
+  }
+  if (process.env.NODE_ENV === 'production' && isLocalMongoUri(trimmed)) {
     return false;
   }
   return true;
@@ -40,10 +53,16 @@ function resolveMongoUri(inputUri) {
 
   if (isInvalidOrPlaceholder) {
     if (isProd) {
-      return process.env.DEFAULT_MONGODB_URI || 'mongodb+srv://Notivexa:Notivexa@cluster0.t09sptg.mongodb.net/notivexa?retryWrites=true&w=majority&appName=Cluster0';
+      return null;
     }
     return process.env.DEV_MONGODB_URI || 'mongodb://127.0.0.1:27017/notivexa';
   }
+
+  if (isProd && isLocalMongoUri(uri)) {
+    console.error('[DB Config Error] Localhost MongoDB URI is forbidden when NODE_ENV=production. Configure a MongoDB Atlas MONGODB_URI.');
+    return null;
+  }
+
   return uri;
 }
 
@@ -245,30 +264,39 @@ let lastErrorLoggedTime = 0;
  */
 async function attemptMongoConnect(inputUri) {
   const uri = resolveMongoUri(inputUri);
-  if (!uri || isConnecting || mongoose.connection.readyState === 1 || mongoose.connection.readyState === 2) {
-    return;
+  if (!uri) {
+    return false;
+  }
+  if (mongoose.connection.readyState === 1) {
+    return true;
+  }
+  if (isConnecting || mongoose.connection.readyState === 2) {
+    return false;
   }
   isConnecting = true;
   try {
     await mongoose.connect(uri, {
       serverSelectionTimeoutMS: 12000,
     });
-    console.log(`✅ MongoDB connected successfully to: ${uri.includes('127.0.0.1') ? 'Local MongoDB' : 'Configured Database Cluster'}`);
+    console.log(`✅ MongoDB connected successfully to: ${isLocalMongoUri(uri) ? 'Local MongoDB' : 'Configured Database Cluster'} (${maskMongoUri(uri).split('@').pop() || 'cluster'})`);
     if (process.env.NODE_ENV !== 'production' || process.env.RUN_DB_SYNC === 'true') {
       await syncLocalDataToMongo();
     }
+    return true;
   } catch (err) {
     const now = Date.now();
-    if (now - lastErrorLoggedTime > 30000) {
-      if (uri.includes('127.0.0.1') || uri.includes('localhost')) {
-        console.warn(`ℹ️  [Local Database] Could not connect to local MongoDB at ${uri}: ${err.message}`);
+    if (now - lastErrorLoggedTime > 15000) {
+      const safeErrMsg = String(err.message || '').replace(/(mongodb(?:\+srv)?:\/\/)([^:/@]+):([^@]+)@/gi, '$1***:***@');
+      if (isLocalMongoUri(uri)) {
+        console.warn(`ℹ️  [Local Database] Could not connect to local MongoDB: ${safeErrMsg}`);
         console.warn('👉 Tip: Start MongoDB locally or set MONGODB_URI in backend/.env to connect to your own MongoDB Atlas cluster.');
       } else {
-        console.warn('⚠️  MongoDB connection failed:', err.message);
-        console.warn('👉 Tip: Check your database credentials and whitelist your server IP in MongoDB Atlas Network Access.');
+        console.error(`❌ [DB Connection Error] ${err.name || 'MongoError'}: ${safeErrMsg}`);
+        console.error('👉 Verify MONGODB_URI user permissions and whitelist Render outbound IPs in MongoDB Atlas Network Access.');
       }
       lastErrorLoggedTime = now;
     }
+    return false;
   } finally {
     isConnecting = false;
   }
@@ -312,23 +340,28 @@ function startMongoManager(inputUri) {
   const isConfigured = isDatabaseConfigured();
 
   if (!isConfigured && process.env.NODE_ENV !== 'test') {
-    console.log('\n========================================================================');
-    console.log('ℹ️  NOTIVEXA DATABASE SETUP: Cloned Instance / No Database Configured');
-    console.log('========================================================================');
-    console.log('Notice: MONGODB_URI is not configured in backend environment variables.');
-    console.log('To isolate data and prevent unauthorized access, this cloned instance');
-    console.log('will NEVER connect to the original developer\'s database.\n');
-    console.log('To configure your own database:');
-    console.log('  1. Local MongoDB (Recommended for local dev):');
-    console.log('     Start mongod on 127.0.0.1:27017 (Auto-detected)');
-    console.log('  2. Dedicated MongoDB Atlas Cluster:');
-    console.log('     Set MONGODB_URI in backend/.env with your own connection string.');
-    console.log('========================================================================\n');
+    if (process.env.NODE_ENV === 'production') {
+      console.error('❌ [DB Config Error] MONGODB_URI is missing, placeholder, or points to localhost in production.');
+      console.error('👉 Configure a valid MongoDB Atlas MONGODB_URI in Render Dashboard -> Environment Variables.');
+    } else {
+      console.log('\n========================================================================');
+      console.log('ℹ️  NOTIVEXA DATABASE SETUP: Cloned Instance / No Database Configured');
+      console.log('========================================================================');
+      console.log('Notice: MONGODB_URI is not configured in backend environment variables.');
+      console.log('To isolate data and prevent unauthorized access, this cloned instance');
+      console.log('will NEVER connect to another developer\'s database.\n');
+      console.log('To configure your own database:');
+      console.log('  1. Local MongoDB (Recommended for local dev):');
+      console.log('     Start mongod on 127.0.0.1:27017 (Auto-detected)');
+      console.log('  2. Dedicated MongoDB Atlas Cluster:');
+      console.log('     Set MONGODB_URI in backend/.env with your own connection string.');
+      console.log('========================================================================\n');
+    }
   }
 
-  if (!uri) return;
+  if (!uri) return Promise.resolve(false);
 
-  attemptMongoConnect(uri);
+  const initialConnectPromise = attemptMongoConnect(uri);
 
   if (!reconnectTimer) {
     reconnectTimer = setInterval(() => {
@@ -338,10 +371,14 @@ function startMongoManager(inputUri) {
     }, 5000);
     if (reconnectTimer.unref) reconnectTimer.unref();
   }
+
+  return initialConnectPromise;
 }
 
 module.exports = {
   isDatabaseConfigured,
+  isLocalMongoUri,
+  maskMongoUri,
   resolveMongoUri,
   ensureDbState,
   syncLocalDataToMongo,

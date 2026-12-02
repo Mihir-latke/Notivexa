@@ -11,6 +11,7 @@ export default function Login() {
   const [showPassword, setShowPassword] = useState(false)
   const [showDemo, setShowDemo] = useState(false)
   const [loading, setLoading] = useState(false)
+  const [inlineError, setInlineError] = useState('')
   const submittingRef = useRef(false)
 
   // 2FA / MFA state
@@ -21,10 +22,14 @@ export default function Login() {
 
   const { login, completeMfaLogin } = useAuth()
   const navigate = useNavigate()
-  const set = (k, v) => setForm(f => ({ ...f, [k]: v }))
+  const set = (k, v) => {
+    if (inlineError) setInlineError('')
+    setForm(f => ({ ...f, [k]: v }))
+  }
 
   const doLogin = async (email, password) => {
     if (submittingRef.current || loading) return
+    setInlineError('')
     submittingRef.current = true
     setLoading(true)
     try {
@@ -43,14 +48,18 @@ export default function Login() {
       navigate('/dashboard')
     } catch (err) {
       const s = err?.response?.status
+      let msg = err?.response?.data?.error || 'Cannot connect to server'
       if (isTransientConnectionError(err)) {
-        toast.error('Server is starting up or restarting. Please wait a few seconds and try again.')
+        msg = 'Server is starting up or temporarily unavailable. Please wait a few seconds and try again.'
       } else if (s === 401) {
-        toast.error('Invalid email or password')
+        msg = err?.response?.data?.error || 'Invalid email or password'
       } else if (s === 400) {
-        toast.error('Please fill all fields')
-      } else {
-        const msg = err?.response?.data?.error || 'Cannot connect to server'
+        msg = err?.response?.data?.error || 'Please fill all fields'
+      } else if (s >= 500) {
+        msg = err?.response?.data?.error || 'Internal server error. Please try again.'
+      }
+      setInlineError(msg)
+      if (!err?._toastShown) {
         toast.error(msg)
       }
     } finally {
@@ -223,6 +232,23 @@ export default function Login() {
                   required
                 />
               </div>
+
+              {inlineError && (
+                <div
+                  role="alert"
+                  style={{
+                    background: 'rgba(239, 68, 68, 0.08)',
+                    border: '1px solid rgba(239, 68, 68, 0.35)',
+                    borderRadius: 10,
+                    padding: '10px 12px',
+                    marginBottom: 10,
+                    fontSize: 12.5,
+                    color: '#991B1B'
+                  }}
+                >
+                  {inlineError}
+                </div>
+              )}
 
               <button
                 type="submit"
