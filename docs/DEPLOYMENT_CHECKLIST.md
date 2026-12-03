@@ -18,8 +18,13 @@ Before initiating deployment on Render, verify that all mandatory environment va
 | `PORT` | **YES** | `10000` | Port assigned by Render or container runner. |
 | `JWT_SECRET` | **YES** | *Persistent secret (min 32 chars; 64-char hex recommended)* | Persistent cryptographic secret used for signing and verifying JWT & MFA tokens (`openssl rand -hex 32`). Server refuses production startup if missing or `< 32` chars. |
 | `MONGODB_URI` | **YES** | `mongodb+srv://<user>:<password>@cluster0.xxx.mongodb.net/notivexa?retryWrites=true&w=majority` | Primary production database connection string. |
-| `RESEND_API_KEY` | **YES (for MFA / Reset Email)** | `re_...` | Resend HTTPS API key (port 443; avoids Render blocked SMTP ports). |
-| `EMAIL_FROM` | **YES (with Resend)** | `"Notivexa Security" <no-reply@yourdomain.com>` | Verified sender email/domain in Resend (`onboarding@resend.dev` for sandbox self-tests). |
+| `EMAIL_HOST` | **YES (for MFA / Reset Email)** | `smtp.gmail.com` | Gmail SMTP hostname (only email transport supported). |
+| `EMAIL_PORT` | **YES (for MFA / Reset Email)** | `587` | SMTP port (`587` with STARTTLS). |
+| `EMAIL_SECURE` | **YES (for MFA / Reset Email)** | `false` | `false` on port `587` (`STARTTLS` required); `true` only on port `465`. |
+| `EMAIL_USER` | **YES (for MFA / Reset Email)** | `notivexahelp@gmail.com` | Authenticated Gmail address used for SMTP login. |
+| `EMAIL_PASS` | **YES (for MFA / Reset Email)** | *16-char Google App Password* | Google App Password generated from Gmail Security settings (never store in Git). |
+| `EMAIL_FROM` | **YES (for MFA / Reset Email)** | `"Notivexa Security" <notivexahelp@gmail.com>` | Sender display header; email address must match authenticated `EMAIL_USER`. |
+| `OTP_RESEND_COOLDOWN_MS` | OPTIONAL | `30000` | Minimum wait interval (ms) before resending MFA or password reset OTPs. |
 | `FRONTEND_URL` | **YES** | `https://notivexa.onrender.com` | Primary frontend URL for CORS & origin checks. |
 | `ALLOWED_ORIGINS` | OPTIONAL | `https://notivexa.onrender.com` | Comma-separated list of extra permitted frontend origins for CORS. |
 | `ALLOW_DEMO_MODE` | OPTIONAL | `false` | When `false`, demo login bypasses are completely disabled. Set to `true` only for staging demo environments. |
@@ -28,6 +33,9 @@ Before initiating deployment on Render, verify that all mandatory environment va
 | `UPLOADS_DIR` | OPTIONAL | `/var/data/uploads` | Path to persistent storage directory for uploaded files and extracted images. |
 | `DATA_DIR` | OPTIONAL | `/var/data/store` | Path to persistent directory for fallback metadata. |
 | `RUN_DB_SYNC` | OPTIONAL | `false` | Set to `true` on initial deployment if migrating legacy accounts from local store. |
+
+> [!WARNING]
+> **Render Free Tier Outbound SMTP Firewall Limitation:** Render Free Tier Web Services block outbound TCP connections on SMTP ports `25`, `465`, and `587` (`ETIMEDOUT`). Because Notivexa enforces Gmail SMTP exclusively (`smtp.gmail.com:587` with STARTTLS) without third-party API fallbacks, production deployments sending live OTP emails must run on a **paid Render instance** or a cloud host allowing outbound TCP `587`. Run `npm --prefix backend run check:email` to verify DNS, port `587`, STARTTLS, and authentication from any environment.
 
 > [!CAUTION]
 > **Secret Rotation Rule:** Do NOT reuse passwords or connection strings that have been previously committed to public Git history. Generate a new database user in MongoDB Atlas with a random 32+ character alphanumeric password.
@@ -166,4 +174,6 @@ curl -X POST https://<your-render-subdomain>.onrender.com/api/auth/login \
 | CORS error in browser console when calling API | Origin not listed in `ALLOWED_ORIGINS`. | Set `ALLOWED_ORIGINS` to include your production domain (e.g. `https://notivexa.onrender.com`). |
 | Uploaded images or documents disappear after restart | Ephemeral filesystem restarted without persistent disk. | Mount a Render Persistent Disk at `/var/data` and configure `UPLOADS_DIR=/var/data/uploads`. |
 | Out of Memory (OOM) during OCR | Too many concurrent OCR workers for 512MB instance. | The server defaults to 2 workers; set `TESSERACT_WORKERS=1` to limit memory usage on Starter tier. |
+| `503` on login/forgot-password with `ETIMEDOUT` or `Unable to connect to Gmail SMTP` | Cloud host blocks outbound SMTP ports `25`/`465`/`587` (e.g., Render Free Tier). | Run `npm --prefix backend run check:email`. Upgrade to a paid Render plan or deploy to a host allowing outbound TCP `587` to `smtp.gmail.com`. |
+| `EAUTH` / `Invalid login` during email send | Invalid or revoked Google App Password or `EMAIL_FROM` mismatch. | Ensure 2-Step Verification is enabled on `notivexahelp@gmail.com`, generate a fresh Google App Password for `EMAIL_PASS`, and keep `EMAIL_FROM` matching `EMAIL_USER`. |
 
