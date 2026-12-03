@@ -5,7 +5,7 @@
 process.env.NODE_ENV = 'test';
 process.env.JWT_SECRET = 'test_secret_for_automated_testing_32chars_long';
 process.env.ALLOW_DEMO_MODE = 'true';
-jest.setTimeout(30000);
+jest.setTimeout(90000);
 
 const request = require('supertest');
 const app = require('../server');

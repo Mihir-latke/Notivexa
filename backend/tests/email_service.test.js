@@ -1,6 +1,6 @@
 /**
  * email_service.test.js
- * Comprehensive 10-Scenario Email Infrastructure & SMTP Resilience Test Suite
+ * Comprehensive Gmail SMTP-Only Transactional Email & Auth Security Test Suite
  */
 process.env.NODE_ENV = 'test';
 process.env.JWT_SECRET = 'test_secret_for_automated_testing_32chars_long';
@@ -16,11 +16,14 @@ const emailService = require('../services/emailService');
 const { User } = require('../models');
 
 const ENV_KEYS = [
+  'EMAIL_HOST',
+  'EMAIL_PORT',
+  'EMAIL_SECURE',
+  'EMAIL_USER',
+  'EMAIL_PASS',
+  'EMAIL_FROM',
   'EMAIL_PROVIDER',
   'EMAIL_STRICT_PROVIDER',
-  'EMAIL_FROM',
-  'SMTP_FROM',
-  'SENDER_EMAIL',
   'BREVO_API_KEY',
   'RESEND_API_KEY',
   'SENDGRID_API_KEY',
@@ -29,7 +32,12 @@ const ENV_KEYS = [
   'SMTP_SECURE',
   'SMTP_USER',
   'SMTP_PASS',
+  'SMTP_FROM',
   'SMTP_SERVICE',
+  'SENDER_EMAIL',
+  'SMTP_CONNECTION_TIMEOUT_MS',
+  'SMTP_GREETING_TIMEOUT_MS',
+  'SMTP_SOCKET_TIMEOUT_MS',
   'NODE_ENV'
 ];
 
@@ -48,25 +56,28 @@ function restoreEnv(snap) {
   emailService.clearDedupeCache();
 }
 
-describe('Notivexa Email Infrastructure & SMTP Timeout Fix Suite (12 Scenarios)', () => {
+function clearEmailEnv() {
+  for (const k of ENV_KEYS) {
+    if (k !== 'NODE_ENV') delete process.env[k];
+  }
+}
+
+function configureValidGmailEnv(overrides = {}) {
+  process.env.EMAIL_HOST = 'smtp.gmail.com';
+  process.env.EMAIL_PORT = '587';
+  process.env.EMAIL_SECURE = 'false';
+  process.env.EMAIL_USER = 'notivexahelp@gmail.com';
+  process.env.EMAIL_PASS = 'abcdefghijklmnop';
+  process.env.EMAIL_FROM = '"Notivexa Security" <notivexahelp@gmail.com>';
+  Object.assign(process.env, overrides);
+}
+
+describe('Notivexa Gmail SMTP-Only Email Infrastructure Suite', () => {
   let savedEnv;
 
   beforeEach(() => {
     savedEnv = snapshotEnv();
-    delete process.env.BREVO_API_KEY;
-    delete process.env.RESEND_API_KEY;
-    delete process.env.SENDGRID_API_KEY;
-    delete process.env.SMTP_HOST;
-    delete process.env.SMTP_PORT;
-    delete process.env.SMTP_SECURE;
-    delete process.env.SMTP_USER;
-    delete process.env.SMTP_PASS;
-    delete process.env.SMTP_SERVICE;
-    delete process.env.EMAIL_FROM;
-    delete process.env.SMTP_FROM;
-    delete process.env.SENDER_EMAIL;
-    delete process.env.EMAIL_STRICT_PROVIDER;
-    process.env.EMAIL_PROVIDER = 'auto';
+    clearEmailEnv();
     emailService.resetTransporter();
     emailService.clearDedupeCache();
   });
@@ -76,349 +87,435 @@ describe('Notivexa Email Infrastructure & SMTP Timeout Fix Suite (12 Scenarios)'
     restoreEnv(savedEnv);
   });
 
-  it('1. SMTP connection verification caches pooled transport and verifies via transporter.verify()', async () => {
-    process.env.SMTP_HOST = 'smtp-relay.example.com';
-    process.env.SMTP_PORT = '587';
-    process.env.SMTP_SECURE = 'false';
-    process.env.SMTP_USER = 'sender@gmail.com';
-    process.env.SMTP_PASS = 'app-pass-1234';
+  it('1. Builds pooled Gmail SMTP transport (smtp.gmail.com:587 STARTTLS) with bounded timeouts', async () => {
+    configureValidGmailEnv();
 
     const verifyMock = jest.fn().mockResolvedValue(true);
-    const sendMailMock = jest.fn().mockResolvedValue({ messageId: '<smtp-1@example.com>' });
-    const closeMock = jest.fn();
+    const sendMailMock = jest.fn().mockResolvedValue({ messageId: '<gmail-1@smtp.gmail.com>' });
     const createTransportSpy = jest.spyOn(nodemailer, 'createTransport').mockReturnValue({
       verify: verifyMock,
       sendMail: sendMailMock,
-      close: closeMock
+      close: jest.fn()
     });
 
     const v1 = await emailService.verifyEmailTransport();
     const v2 = await emailService.verifyEmailTransport();
+
     expect(v1.ok).toBe(true);
     expect(v1.provider).toBe('smtp');
+    expect(v1.host).toBe('smtp.gmail.com');
+    expect(v1.port).toBe(587);
+    expect(v1.requireTLS).toBe(true);
     expect(v2.cached).toBe(true);
     expect(verifyMock).toHaveBeenCalledTimes(1);
 
-    // Ensure explicit SMTP_HOST + port 587 was honored (NOT overridden to Gmail port 465 preset)
     const opts = createTransportSpy.mock.calls[0][0];
-    expect(opts.host).toBe('smtp-relay.example.com');
+    expect(opts.host).toBe('smtp.gmail.com');
     expect(opts.port).toBe(587);
     expect(opts.secure).toBe(false);
     expect(opts.requireTLS).toBe(true);
     expect(opts.pool).toBe(true);
-    expect(opts.family).toBe(4);
-  });
-
-  it('2. Signup email delivery succeeds via configured HTTPS provider (Brevo) without blocking signup', async () => {
-    process.env.BREVO_API_KEY = 'xkeysib-test-brevo-key';
-    process.env.EMAIL_FROM = '"Notivexa Security" <security@notivexa.com>';
-
-    const postSpy = jest.spyOn(axios, 'post').mockResolvedValue({
-      status: 201,
-      data: { messageId: '<brevo-welcome-123>' }
+    expect(opts.auth).toEqual({
+      user: 'notivexahelp@gmail.com',
+      pass: 'abcdefghijklmnop'
     });
-
-    const res = await emailService.sendWelcomeEmail('student@example.edu', 'Aryan', { forceLive: true });
-    expect(res.success).toBe(true);
-    expect(res.provider).toBe('brevo');
-    expect(res.messageId).toBe('<brevo-welcome-123>');
-    expect(postSpy).toHaveBeenCalledWith(
-      'https://api.brevo.com/v3/smtp/email',
-      expect.objectContaining({
-        to: [{ email: 'student@example.edu' }],
-        subject: expect.stringMatching(/Welcome to Notivexa/i)
-      }),
-      expect.any(Object)
-    );
+    expect(opts.connectionTimeout).toBe(10000);
+    expect(opts.greetingTimeout).toBe(10000);
+    expect(opts.socketTimeout).toBe(15000);
+    expect(opts.tls.minVersion).toBe('TLSv1.2');
+    expect(opts.tls.servername).toBe('smtp.gmail.com');
   });
 
-  it('3. OTP email delivery works cleanly via HTTPS providers (Resend / SendGrid)', async () => {
-    process.env.RESEND_API_KEY = 're_test_key_123';
-    process.env.EMAIL_FROM = 'security@notivexa.com';
+  it('2. Defaults host to smtp.gmail.com:587 and supports legacy SMTP_* fallback variables', () => {
+    process.env.SMTP_USER = 'notivexahelp@gmail.com';
+    process.env.SMTP_PASS = 'abcdefghijklmnop';
 
-    const postSpy = jest.spyOn(axios, 'post').mockResolvedValue({
-      status: 200,
-      data: { id: 're_msg_999' }
+    const cfg = emailService.getEmailConfig();
+    expect(cfg.smtpConfigured).toBe(true);
+    expect(cfg.smtpHost).toBe('smtp.gmail.com');
+    expect(cfg.smtpPort).toBe(587);
+    expect(cfg.smtpSecure).toBe(false);
+    expect(cfg.requireTLS).toBe(true);
+    expect(cfg.from.raw).toBe('"Notivexa Security" <notivexahelp@gmail.com>');
+    expect(cfg.from.email).toBe('notivexahelp@gmail.com');
+  });
+
+  it('3. Completely ignores legacy Resend, Brevo, SendGrid, and EMAIL_PROVIDER overrides', async () => {
+    process.env.RESEND_API_KEY = 're_legacy_ignored';
+    process.env.BREVO_API_KEY = 'xkeysib-legacy-ignored';
+    process.env.SENDGRID_API_KEY = 'SG.legacy-ignored';
+    process.env.EMAIL_PROVIDER = 'resend';
+    process.env.EMAIL_FROM = '"Notivexa Security" <onboarding@resend.dev>';
+
+    // Without Gmail credentials, third-party keys must NOT activate email delivery
+    expect(emailService.isEmailConfigured()).toBe(false);
+    expect(emailService.getActiveProvider()).toBe('unconfigured');
+    expect(emailService.getProviderChain()).toEqual([]);
+
+    const status = emailService.getEmailStatus();
+    expect(status.configured).toBe(false);
+    expect(status.provider).toBe('unconfigured');
+    expect(status).not.toHaveProperty('hasResendKey');
+
+    const postSpy = jest.spyOn(axios, 'post');
+    const unconfiguredSend = await emailService.sendMfaOtp('student@college.edu', 'Aryan', '123456', { forceLive: true });
+    expect(unconfiguredSend.success).toBe(false);
+    expect(unconfiguredSend.code).toBe('EMAIL_NOT_CONFIGURED');
+    expect(postSpy).not.toHaveBeenCalled();
+
+    // Even when Resend/Brevo keys remain set in environment, configured Gmail uses SMTP exclusively
+    configureValidGmailEnv({
+      RESEND_API_KEY: 're_still_ignored',
+      BREVO_API_KEY: 'xkeysib-still-ignored',
+      EMAIL_PROVIDER: 'resend'
     });
+    expect(emailService.getActiveProvider()).toBe('smtp');
+    expect(emailService.getProviderChain()).toEqual(['smtp']);
 
-    const res = await emailService.sendMfaOtp('user@college.edu', 'Meera', '482910', { forceLive: true });
-    expect(res.success).toBe(true);
-    expect(res.provider).toBe('resend');
-    expect(res.messageId).toBe('re_msg_999');
-    expect(postSpy.mock.calls[0][0]).toBe('https://api.resend.com/emails');
-  });
-
-  it('4. Forgot password email works and rolls back unsent OTP cleanly if delivery fails in production', async () => {
-    process.env.SENDGRID_API_KEY = 'SG.test_sendgrid_key';
-    process.env.EMAIL_FROM = 'security@notivexa.com';
-
-    const postSpy = jest.spyOn(axios, 'post').mockResolvedValue({
-      status: 202,
-      headers: { 'x-message-id': 'sg_msg_777' },
-      data: ''
-    });
-
-    const res = await emailService.sendPasswordResetOtp('student@college.edu', 'Riya', '193847', { forceLive: true });
-    expect(res.success).toBe(true);
-    expect(res.provider).toBe('sendgrid');
-    expect(postSpy).toHaveBeenCalledWith(
-      'https://api.sendgrid.com/v3/mail/send',
-      expect.any(Object),
-      expect.any(Object)
-    );
-  });
-
-  it('5. Invalid SMTP credentials (EAUTH / 535) fail safely without retrying or leaking password', async () => {
-    process.env.SMTP_HOST = 'smtp.gmail.com';
-    process.env.SMTP_PORT = '587';
-    process.env.SMTP_USER = 'sender@gmail.com';
-    process.env.SMTP_PASS = 'super-secret-wrong-password';
-
-    const authErr = new Error('Invalid login: 535-5.7.8 Username and Password not accepted');
-    authErr.code = 'EAUTH';
-    authErr.responseCode = 535;
-    const sendMailMock = jest.fn().mockRejectedValue(authErr);
-
+    const sendMailMock = jest.fn().mockResolvedValue({ messageId: '<gmail-only-msg>' });
     jest.spyOn(nodemailer, 'createTransport').mockReturnValue({
-      verify: jest.fn().mockRejectedValue(authErr),
+      verify: jest.fn().mockResolvedValue(true),
       sendMail: sendMailMock,
       close: jest.fn()
     });
 
-    const res = await emailService.sendEmail({
-      to: 'target@gmail.com',
-      subject: 'Test Auth',
-      text: 'OTP: 111222',
-      otp: '111222',
-      type: 'mfa_login',
-      forceLive: true
-    });
-
-    expect(res.success).toBe(false);
-    expect(res.code).toBe('EAUTH');
-    expect(res.error).toMatch(/authentication failed/i);
-    expect(res.error).not.toContain('super-secret-wrong-password');
-    expect(res.error).not.toContain('sender@gmail.com');
-    expect(sendMailMock).toHaveBeenCalledTimes(1); // Never retries auth errors
+    const res = await emailService.sendMfaOtp('student@college.edu', 'Aryan', '654321', { forceLive: true });
+    expect(res.success).toBe(true);
+    expect(res.provider).toBe('smtp');
+    expect(sendMailMock).toHaveBeenCalledTimes(1);
+    expect(postSpy).not.toHaveBeenCalled();
   });
 
-  it('6. SMTP connection timeout retries once and seamlessly falls over to HTTPS API provider on Render', async () => {
-    process.env.EMAIL_PROVIDER = 'smtp';
-    process.env.SMTP_HOST = 'smtp.gmail.com';
-    process.env.SMTP_PORT = '587';
-    process.env.SMTP_USER = 'sender@gmail.com';
-    process.env.SMTP_PASS = 'app-pass';
-    process.env.BREVO_API_KEY = 'xkeysib-fallback-key';
-    process.env.EMAIL_FROM = 'sender@gmail.com';
+  it('4. Enforces matched Gmail sender identity and rejects mismatched or invalid EMAIL_FROM', async () => {
+    configureValidGmailEnv({
+      EMAIL_FROM: '"Spoofed" <onboarding@resend.dev>'
+    });
 
-    const timeoutErr = new Error('Connection timeout');
-    timeoutErr.code = 'ETIMEDOUT';
-    const sendMailMock = jest.fn().mockRejectedValue(timeoutErr);
+    const createTransportSpy = jest.spyOn(nodemailer, 'createTransport');
+    const status = emailService.getEmailStatus();
+    expect(status.configured).toBe(false);
+    expect(status.senderConfigured).toBe(false);
+    expect(status.issue).toMatch(/must match authenticated/i);
 
+    const res = await emailService.sendMfaOtp('user@college.edu', 'Riya', '111222', { forceLive: true });
+    expect(res.success).toBe(false);
+    expect(res.code).toBe('INVALID_SENDER');
+    expect(createTransportSpy).not.toHaveBeenCalled();
+  });
+
+  it('5. Sends signup welcome, MFA OTP, and password reset emails strictly with Notivexa Security sender & escaped HTML', async () => {
+    configureValidGmailEnv();
+    const sendMailMock = jest.fn().mockResolvedValue({ messageId: '<gmail-ok@gmail.com>' });
     jest.spyOn(nodemailer, 'createTransport').mockReturnValue({
-      verify: jest.fn().mockRejectedValue(timeoutErr),
+      verify: jest.fn().mockResolvedValue(true),
       sendMail: sendMailMock,
       close: jest.fn()
     });
 
-    const postSpy = jest.spyOn(axios, 'post').mockResolvedValue({
-      status: 201,
-      data: { messageId: '<brevo-failover-ok>' }
-    });
+    const welcomeRes = await emailService.sendWelcomeEmail('newuser@edu.org', 'Aarav <Script>', { forceLive: true });
+    expect(welcomeRes.success).toBe(true);
+    expect(welcomeRes.provider).toBe('smtp');
+    expect(sendMailMock.mock.calls[0][0].from).toBe('"Notivexa Security" <notivexahelp@gmail.com>');
+    expect(sendMailMock.mock.calls[0][0].replyTo).toBe('notivexahelp@gmail.com');
+    expect(sendMailMock.mock.calls[0][0].html).toContain('Aarav &lt;Script&gt;');
+    expect(sendMailMock.mock.calls[0][0].html).not.toContain('<Script>');
 
-    const res = await emailService.sendMfaOtp('student@gmail.com', 'Aryan', '654321', { forceLive: true });
-    expect(res.success).toBe(true);
-    expect(res.provider).toBe('brevo');
-    expect(sendMailMock).toHaveBeenCalledTimes(2); // 1 try + 1 transient retry before HTTPS failover
-    expect(postSpy).toHaveBeenCalledTimes(1);
+    const mfaRes = await emailService.sendMfaOtp('user@edu.org', 'Meera', '482910', { forceLive: true });
+    expect(mfaRes.success).toBe(true);
+    expect(sendMailMock.mock.calls[1][0].subject).toContain('482910');
+    expect(sendMailMock.mock.calls[1][0].html).toContain('482910');
+
+    const resetRes = await emailService.sendPasswordResetOtp('user@edu.org', 'Riya', '193847', { forceLive: true });
+    expect(resetRes.success).toBe(true);
+    expect(sendMailMock.mock.calls[2][0].subject).toContain('193847');
+    expect(sendMailMock.mock.calls[2][0].text).toContain('10 minutes');
   });
 
-  it('7. Provider HTTPS API failure retries transient 5xx and fails safely without crashing backend', async () => {
-    process.env.BREVO_API_KEY = 'xkeysib-failing-key';
-    process.env.EMAIL_FROM = 'security@notivexa.com';
-
-    const apiErr = new Error('Request failed with status code 503');
-    apiErr.response = { status: 503, data: { message: 'Service Unavailable' } };
-    const postSpy = jest.spyOn(axios, 'post').mockRejectedValue(apiErr);
-
-    const res = await emailService.sendPasswordResetOtp('student@gmail.com', 'Riya', '778899', { forceLive: true });
-    expect(res.success).toBe(false);
-    expect(res.error).not.toContain('xkeysib-failing-key');
-    expect(postSpy).toHaveBeenCalledTimes(2); // Initial + 1 safe retry
-  });
-
-  it('8. Duplicate email requests within dedupe window are suppressed to prevent duplicate OTPs', async () => {
-    process.env.BREVO_API_KEY = 'xkeysib-dedupe-key';
-    process.env.EMAIL_FROM = 'security@notivexa.com';
-
-    const postSpy = jest.spyOn(axios, 'post').mockResolvedValue({
-      status: 201,
-      data: { messageId: '<brevo-single>' }
+  it('6. Coalesces concurrent dispatches and suppresses duplicate OTP emails within dedupe window', async () => {
+    configureValidGmailEnv();
+    let releaseSend;
+    const gate = new Promise(resolve => { releaseSend = resolve; });
+    const sendMailMock = jest.fn().mockImplementation(async () => {
+      await gate;
+      return { messageId: '<dedupe-gmail-1>' };
+    });
+    jest.spyOn(nodemailer, 'createTransport').mockReturnValue({
+      verify: jest.fn().mockResolvedValue(true),
+      sendMail: sendMailMock,
+      close: jest.fn()
     });
 
-    const [r1, r2] = await Promise.all([
-      emailService.sendMfaOtp('dup@college.edu', 'Sam', '123987', { forceLive: true }),
-      emailService.sendMfaOtp('dup@college.edu', 'Sam', '123987', { forceLive: true })
-    ]);
-    const r3 = await emailService.sendMfaOtp('dup@college.edu', 'Sam', '123987', { forceLive: true });
+    const p1 = emailService.sendMfaOtp('dup@edu.org', 'Sam', '123987', { forceLive: true });
+    const p2 = emailService.sendMfaOtp('dup@edu.org', 'Sam', '123987', { forceLive: true });
+    releaseSend();
+
+    const [r1, r2] = await Promise.all([p1, p2]);
+    const r3 = await emailService.sendMfaOtp('dup@edu.org', 'Sam', '123987', { forceLive: true });
 
     expect(r1.success).toBe(true);
     expect(r2.success).toBe(true);
     expect(r3.success).toBe(true);
     expect(r3.deduplicated).toBe(true);
-    expect(postSpy).toHaveBeenCalledTimes(1);
+    expect(sendMailMock).toHaveBeenCalledTimes(1);
   });
 
-  it('9. Standard login succeeds when email service is unconfigured, while MFA login rejects 503 without issuing JWT', async () => {
-    const email = `mfa_unavailable_${Date.now()}@notivexa.test`;
+  it('7. Rejects missing or placeholder credentials cleanly before invoking SMTP', async () => {
+    process.env.EMAIL_HOST = 'smtp.gmail.com';
+    process.env.EMAIL_PORT = '587';
+    process.env.EMAIL_USER = 'notivexahelp@gmail.com';
+    process.env.EMAIL_PASS = 'YOUR_GOOGLE_APP_PASSWORD';
+
+    const createTransportSpy = jest.spyOn(nodemailer, 'createTransport');
+    const missingPassRes = await emailService.sendMfaOtp('a@edu.org', 'A', '100001', { forceLive: true });
+    expect(missingPassRes.success).toBe(false);
+    expect(missingPassRes.code).toBe('EMAIL_NOT_CONFIGURED');
+    expect(missingPassRes.error).toMatch(/placeholder/i);
+    expect(createTransportSpy).not.toHaveBeenCalled();
+  });
+
+  it('8. Fails fast without retries on EAUTH (535) and Gmail restriction (534) while never leaking passwords', async () => {
+    const secretPass = 'supersecretapppass16';
+    configureValidGmailEnv({ EMAIL_PASS: secretPass });
+
+    const authErr = new Error(`Invalid login: 535-5.7.8 Username and Password not accepted (${secretPass})`);
+    authErr.code = 'EAUTH';
+    authErr.responseCode = 535;
+    const sendMailMock = jest.fn().mockRejectedValueOnce(authErr);
+    jest.spyOn(nodemailer, 'createTransport').mockReturnValue({
+      verify: jest.fn().mockResolvedValue(true),
+      sendMail: sendMailMock,
+      close: jest.fn()
+    });
+
+    const rAuth = await emailService.sendMfaOtp('a@edu.org', 'A', '111000', { forceLive: true });
+    expect(rAuth.success).toBe(false);
+    expect(rAuth.code).toBe('EAUTH');
+    expect(rAuth.error).toMatch(/authentication failed/i);
+    expect(rAuth.error).not.toContain(secretPass);
+    expect(sendMailMock).toHaveBeenCalledTimes(1);
+
+    // Gmail 534 Application-specific password / security block also fails in 1 attempt
+    const gmailBlockErr = new Error('534-5.7.14 Application-specific password required');
+    gmailBlockErr.responseCode = 534;
+    sendMailMock.mockRejectedValueOnce(gmailBlockErr);
+
+    const r534 = await emailService.sendPasswordResetOtp('b@edu.org', 'B', '222000', { forceLive: true });
+    expect(r534.success).toBe(false);
+    expect(r534.code).toBe('EAUTH');
+    expect(r534.error).toMatch(/app password|security/i);
+    expect(sendMailMock).toHaveBeenCalledTimes(2);
+  });
+
+  it('9. Classifies ETIMEDOUT, ECONNECTION/ECONNREFUSED, ENOTFOUND, STARTTLS/TLS failures, and retries ECONNRESET once safely', async () => {
+    configureValidGmailEnv();
+    const sendMailMock = jest.fn();
+    const closeMock = jest.fn();
+    jest.spyOn(nodemailer, 'createTransport').mockReturnValue({
+      verify: jest.fn().mockResolvedValue(true),
+      sendMail: sendMailMock,
+      close: closeMock
+    });
+
+    // ETIMEDOUT must fail immediately on attempt 1 (avoids double 10s stall on firewall-blocked hosts)
+    const timeoutErr = Object.assign(new Error('Connection timeout'), { code: 'ETIMEDOUT' });
+    sendMailMock.mockRejectedValueOnce(timeoutErr);
+    const rTimeout = await emailService.sendMfaOtp('t1@edu.org', 'T1', '101010', { forceLive: true });
+    expect(rTimeout.success).toBe(false);
+    expect(rTimeout.code).toBe('ETIMEDOUT');
+    expect(rTimeout.error).toMatch(/timed out|unable to connect/i);
+    expect(sendMailMock).toHaveBeenCalledTimes(1);
+
+    // ECONNREFUSED fails immediately on attempt 1
+    const refusedErr = Object.assign(new Error('connect ECONNREFUSED 142.250.1.108:587'), { code: 'ECONNREFUSED' });
+    sendMailMock.mockRejectedValueOnce(refusedErr);
+    const rRefused = await emailService.sendMfaOtp('t2@edu.org', 'T2', '202020', { forceLive: true });
+    expect(rRefused.success).toBe(false);
+    expect(rRefused.code).toBe('ECONNREFUSED');
+    expect(sendMailMock).toHaveBeenCalledTimes(2);
+
+    // ENOTFOUND DNS failure fails immediately
+    const dnsErr = Object.assign(new Error('getaddrinfo ENOTFOUND smtp.gmail.com'), { code: 'ENOTFOUND' });
+    sendMailMock.mockRejectedValueOnce(dnsErr);
+    const rDns = await emailService.sendMfaOtp('t3@edu.org', 'T3', '303030', { forceLive: true });
+    expect(rDns.success).toBe(false);
+    expect(rDns.code).toBe('ENOTFOUND');
+    expect(rDns.error).toMatch(/resolve/i);
+    expect(sendMailMock).toHaveBeenCalledTimes(3);
+
+    // STARTTLS / TLS handshake failure fails immediately with ETLS
+    const tlsErr = Object.assign(new Error('1406:error:wrong version number:STARTTLS failure'), { code: 'ESOCKET' });
+    sendMailMock.mockRejectedValueOnce(tlsErr);
+    const rTls = await emailService.sendMfaOtp('t4@edu.org', 'T4', '404040', { forceLive: true });
+    expect(rTls.success).toBe(false);
+    expect(rTls.code).toBe('ETLS');
+    expect(rTls.error).toMatch(/TLS\/STARTTLS/i);
+    expect(sendMailMock).toHaveBeenCalledTimes(4);
+
+    // Mid-session ECONNRESET safely retries once and recovers
+    const resetErr = Object.assign(new Error('read ECONNRESET'), { code: 'ECONNRESET' });
+    sendMailMock
+      .mockRejectedValueOnce(resetErr)
+      .mockResolvedValueOnce({ messageId: '<recovered-after-reset>' });
+    const rReset = await emailService.sendMfaOtp('t5@edu.org', 'T5', '505050', { forceLive: true });
+    expect(rReset.success).toBe(true);
+    expect(rReset.messageId).toBe('<recovered-after-reset>');
+    expect(sendMailMock).toHaveBeenCalledTimes(6);
+
+    // Gmail daily quota (554) & invalid recipient handled accurately
+    const quotaErr = Object.assign(new Error('554 5.4.5 Daily user sending limit exceeded.'), { responseCode: 554 });
+    sendMailMock.mockRejectedValueOnce(quotaErr);
+    const rQuota = await emailService.sendMfaOtp('t6@edu.org', 'T6', '606060', { forceLive: true });
+    expect(rQuota.success).toBe(false);
+    expect(rQuota.error).toMatch(/limit reached/i);
+
+    const rBadTo = await emailService.sendEmail({ to: 'bad-email', subject: 'x', text: 'y', forceLive: true });
+    expect(rBadTo.success).toBe(false);
+    expect(rBadTo.code).toBe('INVALID_RECIPIENT');
+  });
+
+  it('10. Rejects localhost SMTP in production and validates live vs failed MFA login HTTP 503 rollback', async () => {
+    const origEnv = process.env.NODE_ENV;
+    process.env.NODE_ENV = 'production';
+    process.env.EMAIL_HOST = '127.0.0.1';
+    process.env.EMAIL_PORT = '1025';
+    process.env.EMAIL_USER = 'dev@localhost';
+    process.env.EMAIL_PASS = 'devpass';
+    process.env.EMAIL_FROM = '"Dev" <dev@localhost>';
+
+    const verifyLocal = await emailService.verifyEmailTransport({ force: true });
+    expect(verifyLocal.ok).toBe(false);
+    expect(verifyLocal.error).toMatch(/localhost/i);
+
+    // Clear SMTP in test env, create user with MFA enabled, then simulate failed & succeeded production login
+    process.env.NODE_ENV = 'test';
+    clearEmailEnv();
+    const email = `mfa_smtp_only_${Date.now()}@notivexa.test`;
     const password = 'StrongPassword88!';
 
     const regRes = await request(app).post('/api/auth/register').send({
-      name: 'Email Resilience User',
+      name: 'Gmail SMTP User',
       email,
       password
     });
     expect(regRes.status).toBe(201);
     const token = regRes.body.token;
 
-    // Standard login (mfaEnabled: false) works without email service
-    const stdLogin = await request(app).post('/api/auth/login').send({ email, password });
-    expect(stdLogin.status).toBe(200);
-    expect(stdLogin.body.token).toBeDefined();
-
-    // Enable MFA
-    const toggle = await request(app)
+    await request(app)
       .post('/api/auth/mfa/toggle')
       .set('Authorization', `Bearer ${token}`)
-      .send({ enabled: true });
-    expect(toggle.status).toBe(200);
+      .send({ enabled: true })
+      .expect(200);
 
-    // Simulate production NODE_ENV where SMTP is unconfigured -> MFA login must return 503 and roll back OTP
-    const origNodeEnv = process.env.NODE_ENV;
     process.env.NODE_ENV = 'production';
     try {
-      const mfaLoginFail = await request(app).post('/api/auth/login').send({ email, password });
-      expect(mfaLoginFail.status).toBe(503);
-      expect(mfaLoginFail.body.token).toBeUndefined();
-      expect(mfaLoginFail.body.tempToken).toBeUndefined();
-      expect(mfaLoginFail.body.error).toMatch(/email/i);
+      // Case A: Unconfigured in production -> 503 + OTP rolled back
+      const failRes = await request(app).post('/api/auth/login').send({ email, password });
+      expect(failRes.status).toBe(503);
+      expect(failRes.body.token).toBeUndefined();
+      expect(failRes.body.tempToken).toBeUndefined();
 
       if (mongoose.connection.readyState === 1) {
         const dbUser = await User.findOne({ email }).select('+mfaOtp');
         expect(dbUser.mfaOtp).toBeUndefined();
       }
+
+      // Case B: Configured Gmail SMTP succeeds -> mfaRequired: true, OTP delivered via SMTP, no JWT issued yet
+      configureValidGmailEnv();
+      const sendMailMock = jest.fn().mockResolvedValue({ messageId: '<live-mfa-otp>' });
+      jest.spyOn(nodemailer, 'createTransport').mockReturnValue({
+        verify: jest.fn().mockResolvedValue(true),
+        sendMail: sendMailMock,
+        close: jest.fn()
+      });
+
+      const okMfa = await request(app).post('/api/auth/login').send({ email, password });
+      expect(okMfa.status).toBe(200);
+      expect(okMfa.body.mfaRequired).toBe(true);
+      expect(okMfa.body.tempToken).toBeDefined();
+      expect(okMfa.body.token).toBeUndefined();
+      expect(sendMailMock).toHaveBeenCalledTimes(1);
     } finally {
-      process.env.NODE_ENV = origNodeEnv;
+      process.env.NODE_ENV = origEnv;
     }
   });
 
-  it('10. Backend restart and localhost-in-production protection recovers cleanly with HTTPS provider', async () => {
+  it('11. Production /api/health and /api/setup expose safe Gmail SMTP metadata without exposing secrets or Resend flags', async () => {
+    configureValidGmailEnv({ EMAIL_PASS: 'topsecretapppassword' });
+
+    const healthRes = await request(app).get('/api/health').expect(200);
+    expect(healthRes.body.email).toEqual(expect.objectContaining({
+      configured: true,
+      provider: 'smtp',
+      transportMode: 'gmail_smtp',
+      host: 'smtp.gmail.com',
+      port: 587,
+      senderConfigured: true,
+      issue: null
+    }));
+    expect(JSON.stringify(healthRes.body)).not.toContain('topsecretapppassword');
+    expect(healthRes.body.email).not.toHaveProperty('hasResendKey');
+
+    const setupRes = await request(app).get('/api/setup').expect(200);
+    expect(setupRes.body.email).toEqual(expect.objectContaining({
+      configured: true,
+      provider: 'smtp',
+      transportMode: 'gmail_smtp',
+      senderConfigured: true
+    }));
+    expect(setupRes.body.email).not.toHaveProperty('hasResendKey');
+    expect(JSON.stringify(setupRes.body)).not.toContain('topsecretapppassword');
+  });
+
+  it('12. /api/auth/forgot-password rolls back OTP on SMTP failure and diagnostic tool masks secrets', async () => {
+    const email = `reset_smtp_${Date.now()}@notivexa.test`;
+    const password = 'StrongPassword88!';
+    await request(app).post('/api/auth/register').send({
+      name: 'Reset SMTP User',
+      email,
+      password
+    }).expect(201);
+
+    const origEnv = process.env.NODE_ENV;
     process.env.NODE_ENV = 'production';
-    process.env.SMTP_HOST = '127.0.0.1';
-    process.env.SMTP_PORT = '1025';
-    process.env.SMTP_USER = 'dev@localhost';
-    process.env.SMTP_PASS = 'devpass';
+    try {
+      // Blocked SMTP timeout returns 503 and rolls back reset OTP
+      configureValidGmailEnv({ EMAIL_PASS: 'topsecretapppass99' });
+      const timeoutErr = Object.assign(new Error('Connection timeout'), { code: 'ETIMEDOUT' });
+      const sendMailMock = jest.fn().mockRejectedValueOnce(timeoutErr);
+      jest.spyOn(nodemailer, 'createTransport').mockReturnValue({
+        verify: jest.fn().mockResolvedValue(true),
+        sendMail: sendMailMock,
+        close: jest.fn()
+      });
 
-    // Localhost SMTP must be rejected in production
-    const verifyBlocked = await emailService.verifyEmailTransport({ force: true });
-    expect(verifyBlocked.ok).toBe(false);
-    expect(verifyBlocked.error).toMatch(/localhost/i);
+      const resetFail = await request(app).post('/api/auth/forgot-password').send({ email });
+      expect(resetFail.status).toBe(503);
+      expect(resetFail.body.error).toMatch(/unable to connect|timed out/i);
+      if (mongoose.connection.readyState === 1) {
+        const dbUser = await User.findOne({ email }).select('+resetPasswordOtp');
+        expect(dbUser.resetPasswordOtp).toBeUndefined();
+      }
 
-    // After recovery / restart with Brevo HTTPS API configured
-    emailService.resetTransporter();
-    process.env.BREVO_API_KEY = 'xkeysib-recovered-key';
-    process.env.EMAIL_FROM = 'security@notivexa.com';
+      // Healthy Gmail SMTP delivers reset OTP
+      sendMailMock.mockResolvedValueOnce({ messageId: '<reset-ok-msg>' });
+      const resetOk = await request(app).post('/api/auth/forgot-password').send({ email });
+      expect(resetOk.status).toBe(200);
+      expect(resetOk.body.success).toBe(true);
+    } finally {
+      process.env.NODE_ENV = origEnv;
+    }
 
-    const postSpy = jest.spyOn(axios, 'post').mockResolvedValue({
-      status: 201,
-      data: { messageId: '<recovered-ok>' }
+    // Connectivity diagnostic utility handles unreachable port/DNS safely without leaking secrets
+    configureValidGmailEnv({
+      EMAIL_HOST: 'nonexistent.invalid',
+      EMAIL_PORT: '587',
+      EMAIL_PASS: 'topsecretapppass99'
     });
-
-    const verifyRecovered = await emailService.verifyEmailTransport({ force: true });
-    expect(verifyRecovered.ok).toBe(true);
-    expect(verifyRecovered.provider).toBe('brevo');
-
-    const sendRes = await emailService.sendPasswordResetOtp('recover@college.edu', 'User', '554433', { forceLive: true });
-    expect(sendRes.success).toBe(true);
-    expect(sendRes.provider).toBe('brevo');
-    expect(postSpy).toHaveBeenCalledTimes(1);
-  });
-
-  it('11. Resend works cleanly without SMTP and surfaces explicit EMAIL_FROM diagnostic when sender is missing', async () => {
-    process.env.RESEND_API_KEY = 're_secret_resend_token_abc';
-    delete process.env.EMAIL_FROM;
-    delete process.env.SMTP_HOST;
-    delete process.env.SMTP_USER;
-    delete process.env.SMTP_PASS;
-
-    const missingStatus = emailService.getEmailStatus();
-    expect(missingStatus.configured).toBe(false);
-    expect(missingStatus.hasResendKey).toBe(true);
-    expect(missingStatus.hasFromAddress).toBe(false);
-    expect(missingStatus.issue).toMatch(/EMAIL_FROM/i);
-
-    const missingSend = await emailService.sendMfaOtp('student@college.edu', 'Aria', '112233', { forceLive: true });
-    expect(missingSend.success).toBe(false);
-    expect(missingSend.code).toBe('EMAIL_FROM_MISSING');
-    expect(missingSend.error).toMatch(/EMAIL_FROM/i);
-    expect(missingSend.error).not.toContain('re_secret_resend_token_abc');
-
-    // Now configure valid EMAIL_FROM with NO SMTP variables at all
-    process.env.EMAIL_FROM = '"Notivexa Security" <no-reply@verified.example.edu>';
-    const okStatus = emailService.getEmailStatus();
-    expect(okStatus.configured).toBe(true);
-    expect(okStatus.provider).toBe('resend');
-
-    const verifyRes = await emailService.verifyEmailTransport({ force: true });
-    expect(verifyRes.ok).toBe(true);
-    expect(verifyRes.provider).toBe('resend');
-  });
-
-  it('12. Resend failure modes (401 bad key, 403 unverified domain, 422 invalid recipient, 429 rate limit) fail safely without leaking key', async () => {
-    process.env.RESEND_API_KEY = 're_live_super_secret_key_999';
-    process.env.EMAIL_FROM = '"Notivexa Security" <no-reply@unverified.example.com>';
-    process.env.EMAIL_STRICT_PROVIDER = 'true';
-
-    // 12a. Invalid Resend API key (401) fails fast with 1 attempt and zero key leakage
-    const badKeyErr = new Error('Request failed with status code 401');
-    badKeyErr.response = { status: 401, data: { name: 'validation_error', message: 'API key is invalid' } };
-    const postSpy = jest.spyOn(axios, 'post').mockRejectedValueOnce(badKeyErr);
-
-    const rAuth = await emailService.sendMfaOtp('a@college.edu', 'A', '100001', { forceLive: true });
-    expect(rAuth.success).toBe(false);
-    expect(rAuth.error).toMatch(/authentication failed/i);
-    expect(rAuth.error).not.toContain('re_live_super_secret_key_999');
-    expect(postSpy).toHaveBeenCalledTimes(1);
-
-    // 12b. Unverified sender domain (403) fails fast with actionable sender domain message
-    const domainErr = new Error('Request failed with status code 403');
-    domainErr.response = { status: 403, data: { name: 'validation_error', message: 'The domain is not verified on Resend.' } };
-    postSpy.mockRejectedValueOnce(domainErr);
-
-    const rDomain = await emailService.sendMfaOtp('b@college.edu', 'B', '100002', { forceLive: true });
-    expect(rDomain.success).toBe(false);
-    expect(rDomain.error).toMatch(/sender address or domain is not verified/i);
-    expect(rDomain.error).not.toContain('re_live_super_secret_key_999');
-
-    // 12c. Rate limit (429) retries once and reports clear rate-limit error
-    const rateErr = new Error('Request failed with status code 429');
-    rateErr.response = { status: 429, data: { name: 'rate_limit_exceeded', message: 'Too many requests' } };
-    postSpy.mockRejectedValueOnce(rateErr).mockRejectedValueOnce(rateErr);
-
-    const rRate = await emailService.sendMfaOtp('c@college.edu', 'C', '100003', { forceLive: true });
-    expect(rRate.success).toBe(false);
-    expect(rRate.error).toMatch(/rate limit/i);
-
-    // 12d. Invalid recipient caught locally before API request
-    const callsBefore = postSpy.mock.calls.length;
-    const rBadTo = await emailService.sendEmail({
-      to: 'not-an-email',
-      subject: 'Subj',
-      text: 'Body',
-      forceLive: true
-    });
-    expect(rBadTo.success).toBe(false);
-    expect(rBadTo.code).toBe('INVALID_RECIPIENT');
-    expect(postSpy).toHaveBeenCalledTimes(callsBefore);
+    const { runConnectivityDiagnostics } = require('../scripts/checkEmailConnectivity');
+    const report = await runConnectivityDiagnostics({ verifyAuth: false, timeoutMs: 500 });
+    expect(report.ok).toBe(false);
+    expect(report.config.host).toBe('nonexistent.invalid');
+    expect(report.config.passwordConfigured).toBe(true);
+    expect(JSON.stringify(report)).not.toContain('topsecretapppass99');
   });
 });

@@ -474,7 +474,7 @@ app.get('/api/setup', (req, res) => {
   const emailStatus = emailService.getEmailStatus();
   if (!emailStatus.configured) {
     instructions.email = emailStatus.issue ||
-      'Configure RESEND_API_KEY + EMAIL_FROM (recommended for Render) or BREVO_API_KEY / SENDGRID_API_KEY / SMTP credentials.';
+      'Configure Gmail SMTP credentials (EMAIL_HOST=smtp.gmail.com, EMAIL_PORT=587, EMAIL_SECURE=false, EMAIL_USER, EMAIL_PASS, EMAIL_FROM).';
   }
 
   res.json({ 
@@ -485,8 +485,12 @@ app.get('/api/setup', (req, res) => {
     email: {
       configured: emailStatus.configured,
       provider: emailStatus.provider,
-      hasResendKey: emailStatus.hasResendKey,
+      transportMode: emailStatus.transportMode,
+      host: emailStatus.host,
+      port: emailStatus.port,
+      secure: emailStatus.secure,
       hasFromAddress: emailStatus.hasFromAddress,
+      senderConfigured: emailStatus.senderConfigured,
       issue: emailStatus.issue
     },
     database: {
@@ -542,6 +546,10 @@ app.get('/api/health', (req, res) => {
     email: {
       configured: emailStatus.configured,
       provider: emailStatus.provider,
+      transportMode: emailStatus.transportMode,
+      host: emailStatus.host,
+      port: emailStatus.port,
+      senderConfigured: emailStatus.senderConfigured,
       issue: emailStatus.issue
     },
     auth: {
@@ -674,9 +682,16 @@ async function startServer() {
     console.log(`🚀 Notivexa running on http://localhost:${PORT}`);
     const emailInit = emailService.getEmailStatus();
     if (emailInit.configured) {
-      console.info(`📧 Email service initialized (provider=${emailInit.provider}, chain=${emailInit.configuredProviders.join(',')})`);
+      console.info(
+        `📧 Email service initialized (mode=${emailInit.transportMode}, provider=${emailInit.provider}, host=${emailInit.host}, port=${emailInit.port}, secure=${emailInit.secure}, sender=${emailInit.senderConfigured ? 'verified' : 'invalid'})`
+      );
+      if (process.env.NODE_ENV !== 'test') {
+        emailService.verifyEmailTransport({ force: true }).catch(() => {});
+      }
     } else {
-      console.warn(`⚠️  Email service unconfigured: ${emailInit.issue || 'Set RESEND_API_KEY and EMAIL_FROM in Render Environment.'}`);
+      console.warn(
+        `⚠️  Email service unconfigured: ${emailInit.issue || 'Set EMAIL_HOST, EMAIL_PORT, EMAIL_USER, EMAIL_PASS, and EMAIL_FROM.'}`
+      );
     }
   });
   // Keep sockets open longer than Render / Cloudflare reverse proxies (prevents net::ERR_CONNECTION_CLOSED)

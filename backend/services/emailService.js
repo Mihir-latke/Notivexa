@@ -1,5 +1,4 @@
 const crypto = require('crypto');
-const axios = require('axios');
 const nodemailer = require('nodemailer');
 
 // In-memory store for recent OTP previews in automated tests
@@ -11,7 +10,7 @@ const DEDUPE_MAX_ENTRIES = 500;
 const recentDispatchCache = new Map();
 const inFlightDispatches = new Map();
 
-// Singleton pooled SMTP transporter state
+// Singleton pooled Gmail SMTP transporter state
 let cachedTransportState = {
   key: null,
   transporter: null,
@@ -21,6 +20,10 @@ let cachedTransportState = {
 };
 
 const VERIFY_CACHE_TTL_MS = 60 * 1000;
+const DEFAULT_GMAIL_HOST = 'smtp.gmail.com';
+const DEFAULT_GMAIL_PORT = 587;
+const DEFAULT_FROM_NAME = 'Notivexa Security';
+const SIMPLE_EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 function maskEmail(email) {
   if (!email || typeof email !== 'string' || !email.includes('@')) return String(email || '');
@@ -29,33 +32,55 @@ function maskEmail(email) {
   return `${local[0]}${'*'.repeat(Math.min(6, local.length - 2))}${local[local.length - 1]}@${domain}`;
 }
 
+function escapeHtml(str) {
+  return String(str || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
 function isLocalSmtpHost(host) {
   if (!host || typeof host !== 'string') return false;
   const h = host.trim().toLowerCase();
   return h === 'localhost' || h === '127.0.0.1' || h === '0.0.0.0' || h === '::1';
 }
 
-function parseFromHeader(rawFrom, fallbackEmail, defaultName = 'Notivexa Security') {
+function isPlaceholderSecret(val) {
+  if (!val || typeof val !== 'string') return false;
+  return /^(your_|your-|replace_with|changeme|example|app_password|<)/i.test(val.trim());
+}
+
+function parsePositiveInt(raw, fallback) {
+  const n = parseInt(String(raw || '').trim(), 10);
+  return Number.isFinite(n) && n > 0 ? n : fallback;
+}
+
+function parseFromHeader(rawFrom, fallbackEmail, defaultName = DEFAULT_FROM_NAME) {
   const candidate = (rawFrom || '').trim();
   if (candidate) {
     const match = candidate.match(/^(?:"?([^"]*?)"?\s*)?<([^>\s]+@[^>\s]+)>$/);
     if (match) {
+      const displayName = (match[1] || defaultName).trim() || defaultName;
+      const emailAddr = match[2].trim();
       return {
-        raw: candidate,
-        name: (match[1] || defaultName).trim(),
-        email: match[2].trim()
+        raw: `"${displayName}" <${emailAddr}>`,
+        name: displayName,
+        email: emailAddr
       };
     }
-    if (candidate.includes('@')) {
+    if (SIMPLE_EMAIL_REGEX.test(candidate)) {
       return {
         raw: `"${defaultName}" <${candidate}>`,
         name: defaultName,
         email: candidate
       };
     }
+    return { raw: candidate, name: defaultName, email: '' };
   }
   const safeEmail = (fallbackEmail || '').trim();
-  if (safeEmail && safeEmail.includes('@')) {
+  if (safeEmail && SIMPLE_EMAIL_REGEX.test(safeEmail)) {
     return {
       raw: `"${defaultName}" <${safeEmail}>`,
       name: defaultName,
@@ -65,90 +90,105 @@ function parseFromHeader(rawFrom, fallbackEmail, defaultName = 'Notivexa Securit
   return { raw: '', name: defaultName, email: '' };
 }
 
-function resolveSmtpHost(explicitHost, explicitService, smtpUser) {
-  if (explicitHost) return explicitHost;
-  if (explicitService) {
-    if (explicitService === 'gmail') return 'smtp.gmail.com';
-    if (explicitService === 'outlook' || explicitService === 'hotmail') return 'smtp.office365.com';
-    if (explicitService === 'yahoo') return 'smtp.mail.yahoo.com';
-    return '';
+function sanitizeErrorMessage(message, secret) {
+  let out = String(message || 'Email delivery error');
+  if (secret && typeof secret === 'string' && secret.length >= 4) {
+    out = out.split(secret).join('[REDACTED]');
   }
-  const lowerUser = (smtpUser || '').toLowerCase();
-  if (lowerUser.endsWith('@gmail.com') || lowerUser.endsWith('@googlemail.com')) return 'smtp.gmail.com';
-  if (lowerUser.endsWith('@outlook.com') || lowerUser.endsWith('@hotmail.com') || lowerUser.endsWith('@live.com')) {
-    return 'smtp.office365.com';
-  }
-  if (lowerUser.endsWith('@yahoo.com')) return 'smtp.mail.yahoo.com';
-  if (lowerUser.endsWith('@zoho.com')) return 'smtp.zoho.com';
-  return '';
+  out = out.replace(/(AUTH\s+(?:PLAIN|LOGIN)\s+)[A-Za-z0-9+/=]+/gi, '$1[REDACTED]');
+  return out;
 }
 
-const SIMPLE_EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-
-function isPlaceholderSecret(val) {
-  if (!val || typeof val !== 'string') return false;
-  return /^(your_|replace_with|changeme|re_your|xkeysib-your|SG\.your)/i.test(val.trim());
-}
-
+/**
+ * Reads Gmail SMTP configuration exclusively from EMAIL_* environment variables
+ * (falling back seamlessly to legacy SMTP_* variables so local setups continue working).
+ * Any legacy third-party HTTPS provider keys (Resend/Brevo/SendGrid/Mailgun) are ignored.
+ */
 function getEmailConfig() {
-  const providerMode = (process.env.EMAIL_PROVIDER || 'auto').trim().toLowerCase();
-  const rawBrevo = (process.env.BREVO_API_KEY || '').trim();
-  const rawResend = (process.env.RESEND_API_KEY || '').trim();
-  const rawSendgrid = (process.env.SENDGRID_API_KEY || '').trim();
+  const rawHost = (process.env.EMAIL_HOST || process.env.SMTP_HOST || DEFAULT_GMAIL_HOST).trim();
+  const smtpHost = rawHost || DEFAULT_GMAIL_HOST;
 
-  const brevoApiKey = isPlaceholderSecret(rawBrevo) ? '' : rawBrevo;
-  const resendApiKey = isPlaceholderSecret(rawResend) ? '' : rawResend;
-  const sendgridApiKey = isPlaceholderSecret(rawSendgrid) ? '' : rawSendgrid;
+  const rawPortStr = (process.env.EMAIL_PORT || process.env.SMTP_PORT || String(DEFAULT_GMAIL_PORT)).trim();
+  const parsedPort = parseInt(rawPortStr, 10);
+  const validPort = Number.isFinite(parsedPort) && parsedPort > 0 && parsedPort <= 65535;
+  const smtpPort = validPort ? parsedPort : DEFAULT_GMAIL_PORT;
 
-  const smtpUser = (process.env.SMTP_USER || '').trim();
-  const smtpPass = (process.env.SMTP_PASS || '').trim();
-  const smtpService = (process.env.SMTP_SERVICE || '').trim().toLowerCase();
-  const explicitHost = (process.env.SMTP_HOST || '').trim();
-  const smtpHost = resolveSmtpHost(explicitHost, smtpService, smtpUser);
+  const rawSecureEnv = process.env.EMAIL_SECURE !== undefined && process.env.EMAIL_SECURE !== ''
+    ? process.env.EMAIL_SECURE
+    : (process.env.SMTP_SECURE !== undefined && process.env.SMTP_SECURE !== ''
+      ? process.env.SMTP_SECURE
+      : undefined);
 
-  const parsedPort = parseInt(process.env.SMTP_PORT || '587', 10);
-  const smtpPort = Number.isFinite(parsedPort) && parsedPort > 0 ? parsedPort : 587;
-  const smtpSecure = process.env.SMTP_SECURE !== undefined && process.env.SMTP_SECURE !== ''
-    ? process.env.SMTP_SECURE === 'true'
+  const smtpSecure = rawSecureEnv !== undefined
+    ? String(rawSecureEnv).trim().toLowerCase() === 'true'
     : smtpPort === 465;
+
+  const smtpUser = (process.env.EMAIL_USER || process.env.SMTP_USER || '').trim();
+  const smtpPass = (process.env.EMAIL_PASS || process.env.SMTP_PASS || '').trim();
+  const rawFrom = (process.env.EMAIL_FROM || process.env.SMTP_FROM || '').trim();
+
+  const from = parseFromHeader(rawFrom, smtpUser, DEFAULT_FROM_NAME);
+  const hasFromAddress = Boolean(from.email && SIMPLE_EMAIL_REGEX.test(from.email));
+  const senderMatched = !smtpUser || (hasFromAddress && from.email.toLowerCase() === smtpUser.toLowerCase());
 
   const isProd = process.env.NODE_ENV === 'production';
   const localHostBlocked = isProd && isLocalSmtpHost(smtpHost);
-  const smtpConfigured = Boolean(smtpUser && smtpPass && (smtpHost || smtpService) && !localHostBlocked);
+  const placeholderPass = isPlaceholderSecret(smtpPass);
 
-  const from = parseFromHeader(
-    process.env.EMAIL_FROM || process.env.SMTP_FROM,
-    smtpUser || process.env.SENDER_EMAIL
-  );
-  const hasFromAddress = Boolean(from.email && SIMPLE_EMAIL_REGEX.test(from.email));
-  const hasHttpProviderKey = Boolean(brevoApiKey || resendApiKey || sendgridApiKey);
-  const missingFromForApiProvider = Boolean(hasHttpProviderKey && !hasFromAddress);
-
+  let configErrorCode = null;
   let configIssue = null;
-  if (rawResend && isPlaceholderSecret(rawResend)) {
-    configIssue = 'RESEND_API_KEY is still set to a placeholder value.';
-  } else if (missingFromForApiProvider) {
-    configIssue = 'EMAIL_FROM is missing or invalid. Set EMAIL_FROM (e.g. "Notivexa Security" <no-reply@yourdomain.com>) for HTTPS email delivery.';
-  } else if (localHostBlocked && !hasHttpProviderKey) {
+
+  if (!smtpUser || !smtpPass) {
+    configErrorCode = 'EMAIL_NOT_CONFIGURED';
+    if (!smtpUser && !smtpPass) {
+      configIssue = 'Gmail SMTP credentials are not configured (set EMAIL_USER and EMAIL_PASS).';
+    } else if (!smtpUser) {
+      configIssue = 'EMAIL_USER is missing for Gmail SMTP authentication.';
+    } else {
+      configIssue = 'EMAIL_PASS is missing. Set a Google App Password in EMAIL_PASS.';
+    }
+  } else if (placeholderPass) {
+    configErrorCode = 'EMAIL_NOT_CONFIGURED';
+    configIssue = 'EMAIL_PASS is set to a placeholder value. Configure a valid Google App Password.';
+  } else if (localHostBlocked) {
+    configErrorCode = 'EMAIL_NOT_CONFIGURED';
     configIssue = 'Localhost SMTP host is disallowed in production.';
+  } else if (!smtpHost || !validPort) {
+    configErrorCode = 'EMAIL_NOT_CONFIGURED';
+    configIssue = 'SMTP host or port configuration is invalid.';
+  } else if (rawFrom && !hasFromAddress) {
+    configErrorCode = 'INVALID_SENDER';
+    configIssue = 'EMAIL_FROM is invalid. Set EMAIL_FROM using format "Notivexa Security" <notivexahelp@gmail.com>.';
+  } else if (!senderMatched) {
+    configErrorCode = 'INVALID_SENDER';
+    configIssue = 'EMAIL_FROM address must match authenticated Gmail SMTP EMAIL_USER.';
   }
 
+  const smtpConfigured = Boolean(
+    smtpHost &&
+    validPort &&
+    smtpUser &&
+    smtpPass &&
+    !placeholderPass &&
+    !localHostBlocked &&
+    hasFromAddress &&
+    senderMatched
+  );
+
   return {
-    providerMode,
-    brevoApiKey,
-    resendApiKey,
-    sendgridApiKey,
+    providerMode: 'smtp',
     smtpUser,
     smtpPass,
-    smtpService,
     smtpHost,
     smtpPort,
     smtpSecure,
+    requireTLS: !smtpSecure && !isLocalSmtpHost(smtpHost),
     localHostBlocked,
     smtpConfigured,
     from,
     hasFromAddress,
-    missingFromForApiProvider,
+    senderMatched,
+    configErrorCode,
     configIssue
   };
 }
@@ -158,7 +198,7 @@ function buildTransportKey(cfg) {
     host: cfg.smtpHost,
     port: cfg.smtpPort,
     secure: cfg.smtpSecure,
-    service: cfg.smtpService,
+    requireTLS: cfg.requireTLS,
     user: cfg.smtpUser,
     passLen: cfg.smtpPass.length,
     passDigest: crypto.createHash('sha256').update(cfg.smtpPass).digest('hex')
@@ -181,16 +221,11 @@ function resetTransporter() {
 }
 
 /**
- * Returns a cached, pooled Nodemailer SMTP transporter configured with strict timeouts and TLS.
- * Never overrides explicit SMTP_HOST / SMTP_PORT with Nodemailer's port-465 'gmail' preset.
+ * Returns a cached, pooled Nodemailer Gmail SMTP transporter with STARTTLS & bounded timeouts.
+ * Never switches providers or exposes raw credentials.
  */
 function getTransporter(cfg = getEmailConfig()) {
-  if (!cfg.smtpConfigured) {
-    if (cfg.localHostBlocked) {
-      console.error('[Email Config Error] Localhost SMTP_HOST is disallowed when NODE_ENV=production.');
-    }
-    return null;
-  }
+  if (!cfg.smtpConfigured) return null;
 
   const key = buildTransportKey(cfg);
   if (cachedTransportState.transporter && cachedTransportState.key === key) {
@@ -201,7 +236,12 @@ function getTransporter(cfg = getEmailConfig()) {
 
   const rejectUnauthorized = process.env.SMTP_TLS_REJECT_UNAUTHORIZED !== 'false';
   const smtpFamily = parseInt(process.env.SMTP_FAMILY || '4', 10);
+
   const transportOptions = {
+    host: cfg.smtpHost,
+    port: cfg.smtpPort,
+    secure: cfg.smtpSecure,
+    requireTLS: cfg.requireTLS,
     pool: true,
     maxConnections: 3,
     maxMessages: 50,
@@ -210,25 +250,15 @@ function getTransporter(cfg = getEmailConfig()) {
       user: cfg.smtpUser,
       pass: cfg.smtpPass
     },
-    connectionTimeout: parseInt(process.env.SMTP_CONNECTION_TIMEOUT_MS || '10000', 10) || 10000,
-    greetingTimeout: parseInt(process.env.SMTP_GREETING_TIMEOUT_MS || '10000', 10) || 10000,
-    socketTimeout: parseInt(process.env.SMTP_SOCKET_TIMEOUT_MS || '15000', 10) || 15000,
+    connectionTimeout: parsePositiveInt(process.env.SMTP_CONNECTION_TIMEOUT_MS, 10000),
+    greetingTimeout: parsePositiveInt(process.env.SMTP_GREETING_TIMEOUT_MS, 10000),
+    socketTimeout: parsePositiveInt(process.env.SMTP_SOCKET_TIMEOUT_MS, 15000),
     tls: {
       minVersion: 'TLSv1.2',
-      rejectUnauthorized
+      rejectUnauthorized,
+      servername: cfg.smtpHost
     }
   };
-
-  if (cfg.smtpHost) {
-    transportOptions.host = cfg.smtpHost;
-    transportOptions.port = cfg.smtpPort;
-    transportOptions.secure = cfg.smtpSecure;
-    if (!cfg.smtpSecure && cfg.smtpPort === 587) {
-      transportOptions.requireTLS = true;
-    }
-  } else if (cfg.smtpService) {
-    transportOptions.service = cfg.smtpService;
-  }
 
   const transporter = nodemailer.createTransport(transportOptions);
   cachedTransportState = {
@@ -241,30 +271,8 @@ function getTransporter(cfg = getEmailConfig()) {
   return transporter;
 }
 
-function getEmailStatus(cfg = getEmailConfig()) {
-  const configuredProviders = getProviderChain(cfg);
-  return {
-    configured: configuredProviders.length > 0,
-    provider: configuredProviders[0] || 'unconfigured',
-    configuredProviders,
-    hasResendKey: Boolean(cfg.resendApiKey),
-    hasFromAddress: Boolean(cfg.hasFromAddress),
-    issue: cfg.configIssue || null
-  };
-}
-
 function getProviderChain(cfg = getEmailConfig()) {
-  const available = [];
-  if (cfg.brevoApiKey && cfg.hasFromAddress) available.push('brevo');
-  if (cfg.resendApiKey && cfg.hasFromAddress) available.push('resend');
-  if (cfg.sendgridApiKey && cfg.hasFromAddress) available.push('sendgrid');
-  if (cfg.smtpConfigured) available.push('smtp');
-
-  if (cfg.providerMode && cfg.providerMode !== 'auto' && available.includes(cfg.providerMode)) {
-    const others = available.filter(p => p !== cfg.providerMode);
-    return [cfg.providerMode, ...others];
-  }
-  return available;
+  return cfg.smtpConfigured ? ['smtp'] : [];
 }
 
 function isSmtpConfigured() {
@@ -272,120 +280,210 @@ function isSmtpConfigured() {
 }
 
 function isEmailConfigured() {
-  return getProviderChain().length > 0;
+  return isSmtpConfigured();
 }
 
 function getActiveProvider() {
-  const chain = getProviderChain();
-  return chain.length > 0 ? chain[0] : 'unconfigured';
+  return isSmtpConfigured() ? 'smtp' : 'unconfigured';
 }
 
-function classifyEmailError(err, provider) {
-  const code = String(err?.code || err?.response?.data?.code || err?.response?.data?.name || '').toUpperCase();
-  const httpStatus = err?.response?.status || err?.responseCode || 0;
-  const responseMsg = String(err?.response?.data?.message || err?.response?.data?.error || '');
-  const rawMsg = [err?.message || 'Email delivery error', responseMsg].filter(Boolean).join(' | ');
+function getEmailStatus(cfg = getEmailConfig()) {
+  const configuredProviders = getProviderChain(cfg);
+  return {
+    configured: cfg.smtpConfigured,
+    provider: cfg.smtpConfigured ? 'smtp' : 'unconfigured',
+    configuredProviders,
+    transportMode: 'gmail_smtp',
+    host: cfg.smtpHost,
+    port: cfg.smtpPort,
+    secure: cfg.smtpSecure,
+    requireTLS: cfg.requireTLS,
+    hasFromAddress: Boolean(cfg.hasFromAddress),
+    senderConfigured: Boolean(cfg.smtpConfigured && cfg.hasFromAddress && cfg.senderMatched),
+    fromAddress: cfg.from?.email ? maskEmail(cfg.from.email) : null,
+    issue: cfg.configIssue || null
+  };
+}
+
+/**
+ * Classifies Gmail SMTP transport, network, TLS, auth, and policy errors accurately
+ * without leaking credentials or causing needless login retry stalls.
+ */
+function classifyEmailError(err, cfg = null) {
+  const code = String(err?.code || '').toUpperCase();
+  const responseCode = Number(err?.responseCode || err?.statusCode || 0);
+  const command = String(err?.command || '').toUpperCase();
+  const rawParts = [err?.message || 'Email delivery error', err?.response].filter(Boolean).join(' | ');
+  const rawMsg = sanitizeErrorMessage(rawParts, cfg?.smtpPass);
+
+  const isDnsError = (
+    code === 'ENOTFOUND' ||
+    code === 'EAI_AGAIN' ||
+    code === 'EDNS' ||
+    /getaddrinfo|enotfound|eai_again/i.test(rawMsg)
+  );
+
+  const isTlsError = (
+    code === 'ETLS' ||
+    code === 'CERT_HAS_EXPIRED' ||
+    code === 'UNABLE_TO_VERIFY_LEAF_SIGNATURE' ||
+    code === 'DEPTH_ZERO_SELF_SIGNED_CERT' ||
+    code === 'ERR_TLS_CERT_ALTNAME_INVALID' ||
+    /starttls|tls|ssl handshake|wrong version number|self[- ]signed certificate|certificate/i.test(rawMsg)
+  );
 
   const isAuth = (
     code === 'EAUTH' ||
-    httpStatus === 401 ||
-    httpStatus === 535 ||
-    (httpStatus === 403 && !/domain|verified|sender|from/i.test(rawMsg)) ||
-    /invalid login|username and password not accepted|authentication failed|unauthorized|invalid api key|api key is invalid/i.test(rawMsg)
+    responseCode === 535 ||
+    responseCode === 534 ||
+    /invalid login|username and password not accepted|badcredentials|application-specific password|web login required|authentication failed|5\.7\.8|5\.7\.14/i.test(rawMsg)
+  );
+
+  const isGmailRestriction = (
+    responseCode === 534 ||
+    (responseCode === 554 && /daily|quota|limit|blocked|spam|policy/i.test(rawMsg)) ||
+    (responseCode === 421 && /try again later|temporarily|rate|limit/i.test(rawMsg)) ||
+    /daily user sending limit|application-specific password|web login required|unusual sign-in|suspended/i.test(rawMsg)
   );
 
   const isSenderError = (
     !isAuth &&
-    (httpStatus === 403 || httpStatus === 400 || httpStatus === 422) &&
-    /domain is not verified|verify a domain|sender|from address|not verified|testing emails to your own email address/i.test(rawMsg)
+    (
+      code === 'INVALID_SENDER' ||
+      command === 'MAIL FROM' ||
+      ((responseCode === 550 || responseCode === 553) && /sender|from|mail from|address rejected|5\.7\.1/i.test(rawMsg)) ||
+      /sender.*rejected|invalid sender|from address/i.test(rawMsg)
+    )
   );
 
   const isRecipientError = (
     !isAuth &&
     !isSenderError &&
-    (httpStatus === 400 || httpStatus === 422) &&
-    /recipient|invalid.*email|to address|`to` field/i.test(rawMsg)
+    (
+      code === 'INVALID_RECIPIENT' ||
+      command === 'RCPT TO' ||
+      ((responseCode === 550 || responseCode === 551 || responseCode === 553 || responseCode === 554) &&
+        /recipient|user unknown|no such user|mailbox unavailable|does not exist|invalid.*address/i.test(rawMsg))
+    )
   );
 
-  const isRateLimited = httpStatus === 429 || code === 'RATE_LIMIT_EXCEEDED';
+  const isRateLimited = (
+    !isAuth &&
+    !isSenderError &&
+    !isRecipientError &&
+    (responseCode === 421 || responseCode === 450 || responseCode === 451 || responseCode === 452 ||
+      /rate limit|quota exceeded|daily user sending limit|too many/i.test(rawMsg))
+  );
 
   const isTimeout = (
-    code === 'ETIMEDOUT' ||
-    code === 'ESOCKET' ||
-    code === 'ECONNABORTED' ||
-    /timeout|timed out/i.test(rawMsg)
+    !isDnsError &&
+    !isTlsError &&
+    (code === 'ETIMEDOUT' || /connection timeout|greeting never received|timed out|timeout/i.test(rawMsg))
   );
 
-  const isNetwork = (
-    isTimeout ||
-    code === 'ECONNREFUSED' ||
-    code === 'ECONNRESET' ||
-    code === 'ENOTFOUND' ||
-    code === 'EAI_AGAIN' ||
-    code === 'EHOSTUNREACH' ||
-    code === 'ENETUNREACH'
+  const isConnRefused = (
+    !isTimeout &&
+    !isDnsError &&
+    !isTlsError &&
+    (code === 'ECONNECTION' || code === 'ECONNREFUSED' || code === 'EHOSTUNREACH' || code === 'ENETUNREACH')
   );
 
-  const isTransient = !isAuth && !isSenderError && !isRecipientError && (isNetwork || isRateLimited || httpStatus >= 500);
+  const isSocketDrop = (
+    !isTimeout &&
+    !isTlsError &&
+    !isConnRefused &&
+    (code === 'ECONNRESET' || code === 'ECONNECTIONRESET' || code === 'EPIPE' || code === 'ESOCKET')
+  );
+
+  const isNetwork = isTimeout || isConnRefused || isSocketDrop || isDnsError || isTlsError;
+
+  // Retry once ONLY on mid-session socket drops or transient 4xx SMTP deferrals.
+  // Never retry bad credentials, 5xx quota/policy errors, invalid sender/recipient, DNS, TLS, connection refused, or connect timeouts.
+  const isRetryable = (
+    !isAuth &&
+    !isSenderError &&
+    !isRecipientError &&
+    !isDnsError &&
+    !isTlsError &&
+    !isTimeout &&
+    !isConnRefused &&
+    (isSocketDrop || (isRateLimited && responseCode >= 400 && responseCode < 500))
+  );
+
+  const isTransient = !isAuth && !isSenderError && !isRecipientError && (isNetwork || isRateLimited);
+
+  let resolvedCode = code;
+  if (isTlsError && (!resolvedCode || resolvedCode === 'ESOCKET')) {
+    resolvedCode = 'ETLS';
+  } else if (isAuth && (!resolvedCode || resolvedCode === 'EAUTH' || responseCode === 534 || responseCode === 535)) {
+    resolvedCode = 'EAUTH';
+  } else if (!resolvedCode && responseCode) {
+    resolvedCode = `SMTP_${responseCode}`;
+  } else if (!resolvedCode) {
+    resolvedCode = 'EMAIL_DELIVERY_FAILED';
+  }
 
   let safeMessage = 'Email delivery service is temporarily unavailable. Please try again shortly.';
   if (isAuth) {
-    safeMessage = 'Email delivery service authentication failed. Please contact the administrator.';
+    safeMessage = responseCode === 534
+      ? 'Gmail SMTP authentication restricted: verify Google App Password and account security settings.'
+      : 'Gmail SMTP authentication failed. Check EMAIL_USER and Google App Password.';
   } else if (isSenderError) {
-    safeMessage = 'Email sender address or domain is not verified with the mail provider. Check EMAIL_FROM configuration.';
+    safeMessage = 'Email sender address is invalid or rejected by Gmail SMTP. Ensure EMAIL_FROM matches EMAIL_USER.';
   } else if (isRecipientError) {
-    safeMessage = 'Recipient email address is invalid or rejected by the mail provider.';
-  } else if (isRateLimited) {
-    safeMessage = 'Email delivery rate limit reached temporarily. Please wait a moment and try again.';
-  } else if (isTimeout || isNetwork) {
-    safeMessage = 'Email delivery timed out while reaching the mail server. Please try again later.';
+    safeMessage = 'Recipient email address was rejected by the mail server.';
+  } else if (isTlsError) {
+    safeMessage = 'Secure TLS/STARTTLS negotiation with Gmail SMTP failed.';
+  } else if (isDnsError) {
+    safeMessage = 'Unable to resolve the Gmail SMTP server hostname.';
+  } else if (isRateLimited || (isGmailRestriction && responseCode === 554)) {
+    safeMessage = 'Gmail sending limit reached temporarily. Please wait a moment and try again.';
+  } else if (isTimeout || isConnRefused || isSocketDrop) {
+    safeMessage = 'Unable to connect to Gmail SMTP server (port timed out or connection refused). Please try again shortly.';
   }
 
   return {
-    provider,
-    code: code || (httpStatus ? `HTTP_${httpStatus}` : 'EMAIL_ERROR'),
-    httpStatus,
+    provider: 'smtp',
+    code: resolvedCode,
+    responseCode,
     isAuth,
+    isGmailRestriction,
     isSenderError,
     isRecipientError,
     isRateLimited,
+    isDnsError,
+    isTlsError,
     isTimeout,
+    isConnRefused,
+    isSocketDrop,
     isNetwork,
     isTransient,
+    isRetryable,
     safeMessage,
     internalMessage: rawMsg
   };
 }
 
 /**
- * Verifies active email provider connectivity without leaking secrets.
+ * Verifies live Gmail SMTP connectivity and authentication without exposing secrets.
  */
 async function verifyEmailTransport({ force = false } = {}) {
   const cfg = getEmailConfig();
-  const chain = getProviderChain(cfg);
 
-  if (chain.length === 0) {
+  if (!cfg.smtpConfigured) {
     return {
       ok: false,
-      provider: 'none',
-      error: cfg.configIssue ||
-        'No email provider configured (set RESEND_API_KEY + EMAIL_FROM, BREVO_API_KEY, SENDGRID_API_KEY, or SMTP credentials).'
-    };
-  }
-
-  const primary = chain[0];
-  if (primary !== 'smtp') {
-    return {
-      ok: true,
-      provider: primary,
-      mode: 'https_api',
-      senderConfigured: Boolean(cfg.from.email)
+      provider: 'unconfigured',
+      code: cfg.configErrorCode || 'EMAIL_NOT_CONFIGURED',
+      host: cfg.smtpHost,
+      port: cfg.smtpPort,
+      error: cfg.configIssue || 'Gmail SMTP is not configured.'
     };
   }
 
   const transporter = getTransporter(cfg);
   if (!transporter) {
-    return { ok: false, provider: 'smtp', error: 'SMTP transport could not be initialized.' };
+    return { ok: false, provider: 'smtp', code: 'ECONFIG', error: 'Gmail SMTP transport could not be initialized.' };
   }
 
   const now = Date.now();
@@ -393,6 +491,8 @@ async function verifyEmailTransport({ force = false } = {}) {
     return {
       ok: cachedTransportState.verified,
       provider: 'smtp',
+      host: cfg.smtpHost,
+      port: cfg.smtpPort,
       cached: true,
       error: cachedTransportState.lastVerifyError
     };
@@ -403,111 +503,57 @@ async function verifyEmailTransport({ force = false } = {}) {
     cachedTransportState.verified = true;
     cachedTransportState.lastVerifyAt = Date.now();
     cachedTransportState.lastVerifyError = null;
-    console.info(`[Email Verify] SMTP transport ready (${cfg.smtpHost}:${cfg.smtpPort}, secure=${cfg.smtpSecure})`);
-    return { ok: true, provider: 'smtp', host: cfg.smtpHost, port: cfg.smtpPort };
+    console.info(`[Email Verify] Gmail SMTP transport ready (${cfg.smtpHost}:${cfg.smtpPort}, secure=${cfg.smtpSecure}, requireTLS=${cfg.requireTLS})`);
+    return {
+      ok: true,
+      provider: 'smtp',
+      host: cfg.smtpHost,
+      port: cfg.smtpPort,
+      secure: cfg.smtpSecure,
+      requireTLS: cfg.requireTLS,
+      senderConfigured: Boolean(cfg.hasFromAddress && cfg.senderMatched)
+    };
   } catch (err) {
-    const info = classifyEmailError(err, 'smtp');
+    const info = classifyEmailError(err, cfg);
     cachedTransportState.verified = false;
     cachedTransportState.lastVerifyAt = Date.now();
     cachedTransportState.lastVerifyError = info.safeMessage;
     console.error(`[Email Verify Error] provider=smtp host=${cfg.smtpHost} port=${cfg.smtpPort} code=${info.code}: ${info.internalMessage}`);
-    if (info.isTimeout) {
-      console.error('👉 Hint: Cloud hosts like Render Free Tier block outbound SMTP ports 25/465/587. Configure BREVO_API_KEY, RESEND_API_KEY, or SENDGRID_API_KEY for HTTPS (port 443) delivery.');
+    if (info.isTimeout || info.isConnRefused) {
+      console.error(`👉 Hint: Outbound SMTP port ${cfg.smtpPort} to ${cfg.smtpHost} is unreachable from this environment (Render Free Tier blocks ports 25/465/587).`);
     }
-    return { ok: false, provider: 'smtp', code: info.code, error: info.safeMessage };
+    return {
+      ok: false,
+      provider: 'smtp',
+      code: info.code,
+      host: cfg.smtpHost,
+      port: cfg.smtpPort,
+      error: info.safeMessage
+    };
   }
-}
-
-async function sendViaBrevo({ cfg, to, subject, text, html }) {
-  const res = await axios.post(
-    'https://api.brevo.com/v3/smtp/email',
-    {
-      sender: { name: cfg.from.name, email: cfg.from.email },
-      to: [{ email: to }],
-      subject,
-      htmlContent: html,
-      textContent: text
-    },
-    {
-      headers: {
-        'api-key': cfg.brevoApiKey,
-        'Content-Type': 'application/json',
-        Accept: 'application/json'
-      },
-      timeout: 12000
-    }
-  );
-  return { messageId: res.data?.messageId || `brevo_${Date.now()}`, provider: 'brevo' };
-}
-
-async function sendViaResend({ cfg, to, subject, text, html }) {
-  const res = await axios.post(
-    'https://api.resend.com/emails',
-    {
-      from: cfg.from.raw || cfg.from.email,
-      to: [to],
-      subject,
-      html,
-      text
-    },
-    {
-      headers: {
-        Authorization: `Bearer ${cfg.resendApiKey}`,
-        'Content-Type': 'application/json',
-        'User-Agent': 'Notivexa/2.0'
-      },
-      timeout: 12000
-    }
-  );
-  return { messageId: res.data?.id || `resend_${Date.now()}`, provider: 'resend' };
-}
-
-async function sendViaSendGrid({ cfg, to, subject, text, html }) {
-  const res = await axios.post(
-    'https://api.sendgrid.com/v3/mail/send',
-    {
-      personalizations: [{ to: [{ email: to }] }],
-      from: { email: cfg.from.email, name: cfg.from.name },
-      subject,
-      content: [
-        { type: 'text/plain', value: text || subject },
-        ...(html ? [{ type: 'text/html', value: html }] : [])
-      ]
-    },
-    {
-      headers: {
-        Authorization: `Bearer ${cfg.sendgridApiKey}`,
-        'Content-Type': 'application/json'
-      },
-      timeout: 12000
-    }
-  );
-  return { messageId: res.headers?.['x-message-id'] || `sendgrid_${Date.now()}`, provider: 'sendgrid' };
 }
 
 async function sendViaSmtp({ cfg, to, subject, text, html }) {
   const transporter = getTransporter(cfg);
   if (!transporter) {
-    const err = new Error('SMTP transport unavailable');
-    err.code = 'ECONFIG';
+    const err = new Error('Gmail SMTP transport unavailable');
+    err.code = cfg.configErrorCode || 'ECONFIG';
     throw err;
   }
   const info = await transporter.sendMail({
-    from: cfg.from.raw || cfg.smtpUser,
+    from: cfg.from.raw,
+    replyTo: cfg.from.email,
     to,
     subject,
     text,
     html
   });
-  return { messageId: info?.messageId || `smtp_${Date.now()}`, provider: 'smtp' };
-}
-
-async function dispatchWithProvider(provider, payload) {
-  if (provider === 'brevo') return sendViaBrevo(payload);
-  if (provider === 'resend') return sendViaResend(payload);
-  if (provider === 'sendgrid') return sendViaSendGrid(payload);
-  if (provider === 'smtp') return sendViaSmtp(payload);
-  throw new Error(`Unsupported email provider: ${provider}`);
+  return {
+    messageId: info?.messageId || `smtp_${Date.now()}`,
+    accepted: info?.accepted || [to],
+    rejected: info?.rejected || [],
+    provider: 'smtp'
+  };
 }
 
 function makeDedupeKey({ to, type, subject, otp, text, dedupeKey }) {
@@ -535,7 +581,8 @@ function recordSuccess(dedupeKey, result) {
 }
 
 /**
- * Dispatches an email directly to the recipient's inbox using configured HTTPS API or pooled SMTP.
+ * Dispatches transactional email strictly via configured Gmail SMTP.
+ * Never switches to third-party API providers.
  */
 async function sendEmail({
   to,
@@ -563,7 +610,7 @@ async function sendEmail({
 
   // Fast-path in Jest automated test suite unless forceLive is explicitly requested
   if (process.env.NODE_ENV === 'test' && !forceLive) {
-    return { success: true, simulated: true, otp };
+    return { success: true, simulated: true, provider: 'smtp', otp };
   }
 
   const key = makeDedupeKey({ to: normEmail, type, subject, otp, text, dedupeKey });
@@ -580,63 +627,58 @@ async function sendEmail({
 
   const runDispatch = async () => {
     const cfg = getEmailConfig();
-    const providers = getProviderChain(cfg);
 
-    if (providers.length === 0) {
-      const code = cfg.missingFromForApiProvider ? 'EMAIL_FROM_MISSING' : 'EMAIL_NOT_CONFIGURED';
+    if (!cfg.smtpConfigured) {
+      const code = cfg.configErrorCode || 'EMAIL_NOT_CONFIGURED';
       const errMessage = cfg.configIssue ||
-        'Email delivery service is not configured. Please set RESEND_API_KEY and EMAIL_FROM (or BREVO_API_KEY, SENDGRID_API_KEY, or SMTP credentials).';
+        'Gmail SMTP delivery service is not configured. Set EMAIL_HOST, EMAIL_PORT, EMAIL_USER, EMAIL_PASS, and EMAIL_FROM.';
       console.error(`[Email Error] Cannot send ${type} email to ${maskEmail(normEmail)}: ${code} (${errMessage})`);
       return {
         success: false,
+        provider: 'unconfigured',
         code,
         error: errMessage
       };
     }
 
     let lastFailure = null;
-    const strictSingleProvider = process.env.EMAIL_STRICT_PROVIDER === 'true';
-    const tryProviders = strictSingleProvider ? [providers[0]] : providers;
+    const maxAttempts = 2; // 1 initial attempt + 1 retry ONLY for transient socket drops / 4xx deferrals
 
-    for (const provider of tryProviders) {
-      const maxAttempts = 2; // 1 initial attempt + 1 safe retry on transient errors only
-      for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-        try {
-          const result = await dispatchWithProvider(provider, { cfg, to: normEmail, subject, text, html });
-          const payload = {
-            success: true,
-            provider: result.provider,
-            messageId: result.messageId
-          };
-          if (!allowDuplicate) recordSuccess(key, payload);
-          console.info(`[Email] Delivered ${type} email via ${result.provider} to ${maskEmail(normEmail)} (messageId=${result.messageId})`);
-          return payload;
-        } catch (err) {
-          const classified = classifyEmailError(err, provider);
-          lastFailure = classified;
-          console.error(`[Email Error] provider=${provider} attempt=${attempt} to=${maskEmail(normEmail)} code=${classified.code}: ${classified.internalMessage}`);
-          if (provider === 'smtp' && classified.isTimeout) {
-            console.error('👉 Hint: Outbound SMTP ports (25/465/587) may be blocked by host firewall (e.g. Render Free Tier). Configure BREVO_API_KEY, RESEND_API_KEY, or SENDGRID_API_KEY for HTTPS (port 443) delivery.');
-            // Reset pooled socket cleanly after timeout/socket error
-            resetTransporter();
-          }
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      try {
+        const result = await sendViaSmtp({ cfg, to: normEmail, subject, text, html });
+        const payload = {
+          success: true,
+          provider: 'smtp',
+          messageId: result.messageId
+        };
+        if (!allowDuplicate) recordSuccess(key, payload);
+        console.info(`[Email] Delivered ${type} email via Gmail SMTP to ${maskEmail(normEmail)} (messageId=${result.messageId})`);
+        return payload;
+      } catch (err) {
+        const classified = classifyEmailError(err, cfg);
+        lastFailure = classified;
+        console.error(`[Email Error] provider=smtp host=${cfg.smtpHost} port=${cfg.smtpPort} attempt=${attempt} to=${maskEmail(normEmail)} code=${classified.code}: ${classified.internalMessage}`);
 
-          if (!classified.isTransient || attempt >= maxAttempts) {
-            break;
-          }
-          await new Promise(r => setTimeout(r, 600 * attempt));
+        if (classified.isTimeout || classified.isConnRefused) {
+          console.error(`👉 Hint: Outbound SMTP port ${cfg.smtpPort} to ${cfg.smtpHost} failed from this server (Render Free Tier blocks SMTP ports 25/465/587).`);
+          resetTransporter();
+        } else if (classified.isSocketDrop || classified.isTlsError) {
+          resetTransporter();
         }
-      }
-      // If auth failed on explicitly requested sole provider, stop cleanly
-      if (lastFailure && lastFailure.isAuth && strictSingleProvider) {
-        break;
+
+        if (!classified.isRetryable || attempt >= maxAttempts) {
+          break;
+        }
+        await new Promise(r => setTimeout(r, 400 * attempt));
       }
     }
 
     return {
       success: false,
+      provider: 'smtp',
       code: lastFailure?.code || 'EMAIL_DELIVERY_FAILED',
-      error: lastFailure?.safeMessage || 'Failed to deliver verification email. Please try again later.'
+      error: lastFailure?.safeMessage || 'Failed to deliver verification email via Gmail SMTP. Please try again later.'
     };
   };
 
@@ -657,8 +699,10 @@ async function sendEmail({
  * Sends a 6-digit OTP for Forgot Password recovery.
  */
 async function sendPasswordResetOtp(email, name, otp, options = {}) {
+  const safeTextName = name || 'Student';
+  const safeHtmlName = escapeHtml(safeTextName);
   const subject = `Your Notivexa Password Reset Code: ${otp}`;
-  const text = `Hello ${name || 'Student'},\n\nYour 6-digit password reset code for Notivexa is: ${otp}\n\nThis code will expire in 10 minutes.\n\nIf you did not request a password reset, please ignore this email or contact support.\n\nBest regards,\nNotivexa Security Team`;
+  const text = `Hello ${safeTextName},\n\nYour 6-digit password reset code for Notivexa is: ${otp}\n\nThis code will expire in 10 minutes.\n\nIf you did not request a password reset, please ignore this email or contact support.\n\nBest regards,\nNotivexa Security Team`;
 
   const html = `
     <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; max-width: 540px; margin: 0 auto; padding: 24px; border: 1px solid #e2e8f0; border-radius: 12px; background: #ffffff;">
@@ -668,10 +712,10 @@ async function sendPasswordResetOtp(email, name, otp, options = {}) {
         <p style="margin: 0; color: #64748B; font-size: 14px;">Notivexa Academic Security</p>
       </div>
       <div style="background: #F8FAFC; border-radius: 8px; padding: 18px; margin-bottom: 20px;">
-        <p style="margin: 0 0 10px; color: #334155; font-size: 14px;">Hello <strong>${name || 'Student'}</strong>,</p>
+        <p style="margin: 0 0 10px; color: #334155; font-size: 14px;">Hello <strong>${safeHtmlName}</strong>,</p>
         <p style="margin: 0 0 14px; color: #475569; font-size: 14px; line-height: 1.5;">We received a request to reset your password. Use the verification code below to set a new password:</p>
         <div style="text-align: center; margin: 20px 0;">
-          <span style="display: inline-block; font-size: 32px; font-weight: 800; letter-spacing: 6px; padding: 12px 28px; background: #EEF2FF; color: #4F46E5; border-radius: 8px; border: 1px dashed #6366F1;">${otp}</span>
+          <span style="display: inline-block; font-size: 32px; font-weight: 800; letter-spacing: 6px; padding: 12px 28px; background: #EEF2FF; color: #4F46E5; border-radius: 8px; border: 1px dashed #6366F1;">${escapeHtml(otp)}</span>
         </div>
         <p style="margin: 0; color: #64748B; font-size: 12.5px; text-align: center;">⏱️ This code will expire in <strong>10 minutes</strong>.</p>
       </div>
@@ -689,8 +733,10 @@ async function sendPasswordResetOtp(email, name, otp, options = {}) {
  * Sends a 6-digit OTP for Two-Factor Authentication (MFA).
  */
 async function sendMfaOtp(email, name, otp, options = {}) {
+  const safeTextName = name || 'Student';
+  const safeHtmlName = escapeHtml(safeTextName);
   const subject = `Your Notivexa Login Verification Code: ${otp}`;
-  const text = `Hello ${name || 'Student'},\n\nYour 2FA login verification code for Notivexa is: ${otp}\n\nThis code will expire in 5 minutes.\n\nBest regards,\nNotivexa Security Team`;
+  const text = `Hello ${safeTextName},\n\nYour 2FA login verification code for Notivexa is: ${otp}\n\nThis code will expire in 5 minutes.\n\nBest regards,\nNotivexa Security Team`;
 
   const html = `
     <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; max-width: 540px; margin: 0 auto; padding: 24px; border: 1px solid #e2e8f0; border-radius: 12px; background: #ffffff;">
@@ -700,10 +746,10 @@ async function sendMfaOtp(email, name, otp, options = {}) {
         <p style="margin: 0; color: #64748B; font-size: 14px;">Confirm Your Sign-In Request</p>
       </div>
       <div style="background: #F8FAFC; border-radius: 8px; padding: 18px; margin-bottom: 20px;">
-        <p style="margin: 0 0 10px; color: #334155; font-size: 14px;">Hello <strong>${name || 'Student'}</strong>,</p>
+        <p style="margin: 0 0 10px; color: #334155; font-size: 14px;">Hello <strong>${safeHtmlName}</strong>,</p>
         <p style="margin: 0 0 14px; color: #475569; font-size: 14px; line-height: 1.5;">A login attempt was initiated for your Notivexa account. Enter this 6-digit security code to finish logging in:</p>
         <div style="text-align: center; margin: 20px 0;">
-          <span style="display: inline-block; font-size: 32px; font-weight: 800; letter-spacing: 6px; padding: 12px 28px; background: #ECFDF5; color: #059669; border-radius: 8px; border: 1px dashed #10B981;">${otp}</span>
+          <span style="display: inline-block; font-size: 32px; font-weight: 800; letter-spacing: 6px; padding: 12px 28px; background: #ECFDF5; color: #059669; border-radius: 8px; border: 1px dashed #10B981;">${escapeHtml(otp)}</span>
         </div>
         <p style="margin: 0; color: #64748B; font-size: 12.5px; text-align: center;">⏱️ This security code is valid for <strong>5 minutes</strong>.</p>
       </div>
@@ -721,9 +767,10 @@ async function sendMfaOtp(email, name, otp, options = {}) {
  * Sends a welcome confirmation email on signup.
  */
 async function sendWelcomeEmail(email, name, options = {}) {
-  const safeName = name || 'Scholar';
+  const safeTextName = name || 'Scholar';
+  const safeHtmlName = escapeHtml(safeTextName);
   const subject = 'Welcome to Notivexa — Your AI Academic Workspace';
-  const text = `Hello ${safeName},\n\nWelcome to Notivexa! Your student account is ready. Upload textbooks, PDFs, or lecture notes to generate structured notes, practice exams, flashcards, and grounded tutoring.\n\nBest regards,\nNotivexa Team`;
+  const text = `Hello ${safeTextName},\n\nWelcome to Notivexa! Your student account is ready. Upload textbooks, PDFs, or lecture notes to generate structured notes, practice exams, flashcards, and grounded tutoring.\n\nBest regards,\nNotivexa Team`;
 
   const html = `
     <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; max-width: 540px; margin: 0 auto; padding: 24px; border: 1px solid #e2e8f0; border-radius: 12px; background: #ffffff;">
@@ -733,7 +780,7 @@ async function sendWelcomeEmail(email, name, options = {}) {
         <p style="margin: 0; color: #64748B; font-size: 14px;">Intelligent Academic Learning Platform</p>
       </div>
       <div style="background: #F8FAFC; border-radius: 8px; padding: 18px; margin-bottom: 20px;">
-        <p style="margin: 0 0 10px; color: #334155; font-size: 14px;">Hello <strong>${safeName}</strong>,</p>
+        <p style="margin: 0 0 10px; color: #334155; font-size: 14px;">Hello <strong>${safeHtmlName}</strong>,</p>
         <p style="margin: 0; color: #475569; font-size: 14px; line-height: 1.5;">Your Notivexa account has been created successfully. You can now upload textbooks and study notes to generate structured study guides, flashcards, question papers, and grounded AI tutoring.</p>
       </div>
       <div style="border-top: 1px solid #E2E8F0; padding-top: 14px; font-size: 11px; color: #94A3B8; text-align: center;">
@@ -756,6 +803,7 @@ module.exports = {
   getEmailStatus,
   getProviderChain,
   getActiveProvider,
+  classifyEmailError,
   isSmtpConfigured,
   isEmailConfigured,
   getRecentOtp: (email) => recentOtpStore.get((email || '').toLowerCase().trim()),
